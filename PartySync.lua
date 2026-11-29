@@ -6,9 +6,13 @@ ns.PartySync = PartySync
 local PREFIX = "QUESTGOTOZ"
 local lastBroadcastTime = 0
 local BROADCAST_THROTTLE = 2.0
+local lastQueryTime = {}
+local QUERY_THROTTLE = 5.0
 
--- [questID] = { [senderShortName] = { text = "5/8", ts = GetTime() } }
+-- [questID] = { [senderShortName] = { state = "turnin"|"done"|"progress"|"missing", text = "5/8", ts = GetTime() } }
 local partyProgress = {}
+-- [senderShortName] = lastSeenTimestamp (QuestGoToZ kullanan grup uyeleri)
+local knownSyncUsers = {}
 
 local function StripRealm(name)
     if not ns:IsSafeString(name) then
@@ -26,20 +30,58 @@ local function GetSelfShortName()
     return nil
 end
 
+local function GetNow()
+    return (type(_G.GetTime) == "function") and _G.GetTime() or 0
+end
+
 local function GetGroupChannel()
     local okInst, inInst = ns:SafeGlobal("IsInGroup", _G.LE_PARTY_CATEGORY_INSTANCE or 2)
-    if okInst and inInst then
+    if okInst and ns:IsSafeBoolean(inInst) and inInst then
         return "INSTANCE_CHAT"
     end
     local okRaid, inRaid = ns:SafeGlobal("IsInRaid")
-    if okRaid and inRaid then
+    if okRaid and ns:IsSafeBoolean(inRaid) and inRaid then
         return "RAID"
     end
     local okGrp, inGrp = ns:SafeGlobal("IsInGroup")
-    if okGrp and inGrp then
+    if okGrp and ns:IsSafeBoolean(inGrp) and inGrp then
         return "PARTY"
     end
     return nil
+end
+
+local function GetLocalQuestStatusToken(qid)
+    if not ns:IsSafeNumber(qid) or qid <= 0 then
+        return "NO"
+    end
+    local okOn, isOn = ns:TrySafeC("C_QuestLog", "IsOnQuest", qid)
+    if okOn and ns:IsSafeBoolean(isOn) and isOn then
+        local okComp, isComp = ns:TrySafeC("C_QuestLog", "IsComplete", qid)
+        if okComp and ns:IsSafeBoolean(isComp) and isComp then
+            return "OK"
+        end
+        local okObj, objectives = ns:TrySafeC("C_QuestLog", "GetQuestObjectives", qid)
+        if okObj and type(objectives) == "table" and #objectives > 0 then
+            local sumCur, sumReq = 0, 0
+            for i = 1, #objectives do
+                local obj = objectives[i]
+                if type(obj) == "table" and ns:IsSafeNumber(obj.numFulfilled) and ns:IsSafeNumber(obj.numRequired) and obj.numRequired > 0 then
+                    sumCur = sumCur + obj.numFulfilled
+                    sumReq = sumReq + obj.numRequired
+                end
+            end
+            if sumReq > 0 then
+                return string.format("%d/%d", sumCur, sumReq)
+            end
+        end
+        return "0/1"
+    end
+
+    local okDone, isDone = ns:TrySafeC("C_QuestLog", "IsQuestFlaggedCompleted", qid)
+    if okDone and ns:IsSafeBoolean(isDone) and isDone then
+        return "DONE"
+    end
+    return "NO"
 end
 
 -- Kendi gorev ilerlememizi kisa formatta paketler (orn: "123:3/8;456:OK")
@@ -55,28 +97,8 @@ local function BuildProgressPayload()
         local okInfo, info = ns:TrySafeC("C_QuestLog", "GetInfo", idx)
         if okInfo and type(info) == "table" and not info.isHeader and not info.isHidden and ns:IsSafeNumber(info.questID) then
             local qid = info.questID
-            local okComp, isComp = ns:TrySafeC("C_QuestLog", "IsComplete", qid)
-            local statusStr = nil
-            if okComp and isComp == true then
-                statusStr = "OK"
-            else
-                local okObj, objectives = ns:TrySafeC("C_QuestLog", "GetQuestObjectives", qid)
-                if okObj and type(objectives) == "table" and #objectives > 0 then
-                    local sumCur, sumReq = 0, 0
-                    for i = 1, #objectives do
-                        local obj = objectives[i]
-                        if type(obj) == "table" and ns:IsSafeNumber(obj.numFulfilled) and ns:IsSafeNumber(obj.numRequired) and obj.numRequired > 0 then
-                            sumCur = sumCur + obj.numFulfilled
-                            sumReq = sumReq + obj.numRequired
-                        end
-                    end
-                    if sumReq > 0 then
-                        statusStr = string.format("%d/%d", sumCur, sumReq)
-                    end
-                end
-            end
-
-            if statusStr then
+            local statusStr = GetLocalQuestStatusToken(qid)
+            if statusStr and statusStr ~= "NO" and statusStr ~= "DONE" then
                 local token = tostring(qid) .. ":" .. statusStr
                 if totalLen + #token + 1 > 230 then
                     break
@@ -88,44 +110,65 @@ local function BuildProgressPayload()
     end
 
     if #parts == 0 then
-        return nil
+        return "HELLO"
     end
     return table.concat(parts, ";")
 end
 
+local function StoreMemberQuestToken(qid, shortSender, st, now)
+    if not (ns:IsSafeNumber(qid) and shortSender and st) then return end
+    partyProgress[qid] = partyProgress[qid] or {}
+    if st == "OK" then
+        partyProgress[qid][shortSender] = { state = "turnin", text = "Tamam", ts = now }
+    elseif st == "DONE" then
+        partyProgress[qid][shortSender] = { state = "done", text = "Teslim Etti", ts = now }
+    elseif st == "NO" then
+        partyProgress[qid][shortSender] = { state = "missing", text = "Hic Almadi", ts = now }
+    else
+        partyProgress[qid][shortSender] = { state = "progress", text = st, ts = now }
+    end
+end
+
 function PartySync:BroadcastNow(force)
     local db = ns.db or ns.DEFAULTS
-    if not db.partySync then
-        return
-    end
+    if not db.partySync then return end
 
     local channel = GetGroupChannel()
-    if not channel then
-        return
-    end
+    if not channel then return end
 
-    local now = (type(GetTime) == "function") and GetTime() or 0
+    local now = GetNow()
     if not force and (now - lastBroadcastTime) < BROADCAST_THROTTLE then
         return
     end
 
     local payload = BuildProgressPayload()
-    if not payload then
-        return
-    end
+    if not payload then return end
 
     lastBroadcastTime = now
     ns:TrySafeC("C_ChatInfo", "SendAddonMessage", PREFIX, payload, channel)
 end
 
+-- Hover yapilan bir gorev icin gruptaki QuestGoToZ uyelerinden kesin durum (DONE/NO/OK/X/Y) iste
+function PartySync:RequestQuestStatus(questID)
+    local db = ns.db or ns.DEFAULTS
+    if not (db and db.partySync) or not ns:IsSafeNumber(questID) or questID <= 0 then
+        return
+    end
+    local channel = GetGroupChannel()
+    if not channel then return end
+
+    local now = GetNow()
+    if lastQueryTime[questID] and (now - lastQueryTime[questID]) < QUERY_THROTTLE then
+        return
+    end
+    lastQueryTime[questID] = now
+    ns:TrySafeC("C_ChatInfo", "SendAddonMessage", PREFIX, "Q:" .. tostring(questID), channel)
+end
+
 local function ParseIncoming(sender, message)
     local db = ns.db or ns.DEFAULTS
-    if not db.partySync then
-        return
-    end
-    if not ns:IsSafeString(sender) or not ns:IsSafeString(message) then
-        return
-    end
+    if not db.partySync then return end
+    if not ns:IsSafeString(sender) or not ns:IsSafeString(message) then return end
 
     local shortSender = StripRealm(sender)
     local selfName = GetSelfShortName()
@@ -133,33 +176,58 @@ local function ParseIncoming(sender, message)
         return
     end
 
-    local now = (type(GetTime) == "function") and GetTime() or 0
+    local now = GetNow()
+    knownSyncUsers[shortSender] = now
+
+    if message == "HELLO" then
+        return
+    end
+
+    -- 1) Durum istegi: Q:<questID> -> hemen R:<questID>:<STATUS> yaniti don
+    local reqQ = message:match("^Q:(%d+)$")
+    if reqQ then
+        local qid = tonumber(reqQ)
+        local channel = GetGroupChannel()
+        if qid and channel then
+            local st = GetLocalQuestStatusToken(qid)
+            ns:TrySafeC("C_ChatInfo", "SendAddonMessage", PREFIX, "R:" .. tostring(qid) .. ":" .. st, channel)
+        end
+        return
+    end
+
+    -- 2) Durum yaniti: R:<questID>:<STATUS>
+    local repQ, repSt = message:match("^R:(%d+):([%w/%-]+)$")
+    if repQ and repSt then
+        StoreMemberQuestToken(tonumber(repQ), shortSender, repSt, now)
+        return
+    end
+
+    -- 3) Teslim bildirimi: D:<questID>
+    local doneQ = message:match("^D:(%d+)$")
+    if doneQ then
+        StoreMemberQuestToken(tonumber(doneQ), shortSender, "DONE", now)
+        return
+    end
+
+    -- 4) Toplu ilerleme yayini: "123:3/8;456:OK"
     for token in message:gmatch("[^;]+") do
         local qStr, st = token:match("^(%d+):([%w/%-]+)$")
         local qid = qStr and tonumber(qStr)
         if qid and st then
-            partyProgress[qid] = partyProgress[qid] or {}
-            partyProgress[qid][shortSender] = {
-                text = (st == "OK") and "Tamam" or st,
-                ts = now,
-            }
+            StoreMemberQuestToken(qid, shortSender, st, now)
         end
     end
 end
 
--- Belirli bir gorev icin gruptaki arkadaslarin ilerlemesini dondurur
+-- Geriye donuk uyumluluk icin kisa ilerleme listesi
 function PartySync:GetPartyProgress(questID)
     local db = ns.db or ns.DEFAULTS
-    if not db.partySync or not ns:IsSafeNumber(questID) then
-        return nil
-    end
+    if not db.partySync or not ns:IsSafeNumber(questID) then return nil end
 
     local bucket = partyProgress[questID]
-    if type(bucket) ~= "table" then
-        return nil
-    end
+    if type(bucket) ~= "table" then return nil end
 
-    local now = (type(GetTime) == "function") and GetTime() or 0
+    local now = GetNow()
     local result = {}
     for name, info in pairs(bucket) do
         if type(info) == "table" and (now - (info.ts or 0)) <= 180 then
@@ -168,14 +236,119 @@ function PartySync:GetPartyProgress(questID)
             bucket[name] = nil
         end
     end
+    if #result == 0 then return nil end
+    table.sort(result, function(a, b) return a.name < b.name end)
+    return result
+end
 
-    if #result == 0 then
+local function CheckBlizzardUnitOnQuest(unit, questID)
+    local ok1, res1 = ns:TrySafeC("C_QuestLog", "IsUnitOnQuest", unit, questID)
+    if ok1 and ns:IsSafeBoolean(res1) then return res1 end
+    local ok2, res2 = ns:SafeGlobal("IsUnitOnQuestByQuestID", questID, unit)
+    if ok2 and ns:IsSafeBoolean(res2) then return res2 end
+    return nil
+end
+
+local function GetUnitClassRGB(unit)
+    local okC, _, cls = ns:SafeGlobal("UnitClass", unit)
+    if okC and ns:IsSafeString(cls) and _G.RAID_CLASS_COLORS and _G.RAID_CLASS_COLORS[cls] then
+        local c = _G.RAID_CLASS_COLORS[cls]
+        return c.r or 0.9, c.g or 0.9, c.b or 0.9
+    end
+    return 0.85, 0.90, 0.98
+end
+
+-- Gruptaki TUM uyelerin bu gorevdeki detayli durumunu alt alta listelemek icin dondurur
+-- Her satir: { name, cr, cg, cb, label, lr, lg, lb }
+function PartySync:GetDetailedPartyStatus(questID)
+    local db = ns.db or ns.DEFAULTS
+    if not (db and db.partySync) or not ns:IsSafeNumber(questID) or questID <= 0 then
         return nil
     end
-    table.sort(result, function(a, b)
-        return a.name < b.name
-    end)
-    return result
+
+    local channel = GetGroupChannel()
+    if not channel then return nil end
+
+    local units = {}
+    local okRaid, inRaid = ns:SafeGlobal("IsInRaid")
+    if okRaid and ns:IsSafeBoolean(inRaid) and inRaid then
+        local okNum, num = ns:SafeGlobal("GetNumGroupMembers")
+        local cnt = (okNum and ns:IsSafeNumber(num)) and math.min(num, 40) or 0
+        for i = 1, cnt do
+            local u = "raid" .. i
+            local okSelf, isSelf = ns:SafeGlobal("UnitIsUnit", u, "player")
+            if not (okSelf and ns:IsSafeBoolean(isSelf) and isSelf) then
+                table.insert(units, u)
+            end
+        end
+    else
+        for i = 1, 4 do
+            local u = "party" .. i
+            local okEx, ex = ns:SafeGlobal("UnitExists", u)
+            if okEx and ns:IsSafeBoolean(ex) and ex then
+                table.insert(units, u)
+            end
+        end
+    end
+
+    if #units == 0 then return nil end
+
+    local now = GetNow()
+    local bucket = partyProgress[questID]
+    local rows = {}
+
+    for i = 1, #units do
+        local u = units[i]
+        local okN, rawName = ns:SafeGlobal("UnitName", u)
+        local shortName = (okN and ns:IsSafeString(rawName)) and StripRealm(rawName) or u
+        local cr, cg, cb = GetUnitClassRGB(u)
+
+        local rec = (type(bucket) == "table") and bucket[shortName] or nil
+        if rec and (now - (rec.ts or 0)) > 240 then
+            rec = nil
+        end
+
+        local label, lr, lg, lb
+        if rec then
+            if rec.state == "turnin" then
+                label, lr, lg, lb = "Teslim Edecek (Tamam)", 0.30, 1.00, 0.45
+            elseif rec.state == "done" then
+                label, lr, lg, lb = "Teslim Etti", 0.40, 0.80, 1.00
+            elseif rec.state == "missing" then
+                label, lr, lg, lb = "Hic Almadi", 1.00, 0.38, 0.38
+            else
+                label, lr, lg, lb = "Yapiyor (" .. (rec.text or "?") .. ")", 1.00, 0.86, 0.25
+            end
+        else
+            local hasAddon = knownSyncUsers[shortName] and ((now - knownSyncUsers[shortName]) <= 300)
+            local blizzOn = CheckBlizzardUnitOnQuest(u, questID)
+            if blizzOn == true then
+                if hasAddon then
+                    label, lr, lg, lb = "Yapiyor (senkron bekleniyor)", 1.00, 0.86, 0.25
+                else
+                    label, lr, lg, lb = "Gorevi Var (addon yok)", 0.95, 0.88, 0.50
+                end
+            elseif blizzOn == false then
+                if hasAddon then
+                    label, lr, lg, lb = "Almamis / Teslim Etti", 0.72, 0.76, 0.84
+                else
+                    label, lr, lg, lb = "Yok / Bitirmis (addon yok)", 0.58, 0.62, 0.68
+                end
+            else
+                label, lr, lg, lb = "Bilinmiyor", 0.58, 0.62, 0.68
+            end
+        end
+
+        table.insert(rows, {
+            name = shortName,
+            cr = cr, cg = cg, cb = cb,
+            label = label,
+            lr = lr, lg = lg, lb = lb,
+        })
+    end
+
+    table.sort(rows, function(a, b) return a.name < b.name end)
+    return rows
 end
 
 local syncEventFrame = CreateFrame("Frame", "QuestGoToZPartySyncEventFrame")
@@ -189,6 +362,7 @@ syncEventFrame:SetScript("OnEvent", function(_, event, prefix, msg, _, sender)
     elseif event == "GROUP_ROSTER_UPDATE" then
         if not GetGroupChannel() then
             wipe(partyProgress)
+            wipe(knownSyncUsers)
         else
             ns:TrySafeC("C_Timer", "After", 1.0, function()
                 PartySync:BroadcastNow(true)
@@ -199,11 +373,17 @@ end)
 
 ns:RegisterCallback("PLAYER_LOGIN", function()
     ns:TrySafeC("C_ChatInfo", "RegisterAddonMessagePrefix", PREFIX)
-    ns:TrySafeC("C_Timer", "After", 2.0, function()
+    ns:TrySafeC("C_Timer", "After", 3.0, function()
         PartySync:BroadcastNow(true)
     end)
 end)
 
-ns:RegisterCallback("QUEST_LOG_UPDATE", function()
-    PartySync:BroadcastNow(false)
+ns:RegisterCallback("QUEST_LOG_UPDATE", function() PartySync:BroadcastNow(false) end)
+ns:RegisterCallback("QUEST_ACCEPTED", function() PartySync:BroadcastNow(true) end)
+ns:RegisterCallback("QUEST_TURNED_IN", function(questID)
+    local channel = GetGroupChannel()
+    if channel and ns:IsSafeNumber(questID) and questID > 0 and ns.db and ns.db.partySync then
+        ns:TrySafeC("C_ChatInfo", "SendAddonMessage", PREFIX, "D:" .. tostring(questID), channel)
+    end
+    PartySync:BroadcastNow(true)
 end)

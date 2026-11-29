@@ -2,7 +2,7 @@
 ## Title: QuestGoToZ
 ## Notes: Gorev yonlendirme, yakindaki gorevler ve mesafe oku (World of Warcraft: Forever / Midnight)
 ## Author: QuestGoToZ
-## Version: 1.4.0
+## Version: 1.4.1
 ## SavedVariables: QuestGoToZDB
 
 Core.lua
@@ -16,6 +16,7 @@ GearAdvisor.lua
 GearQuest.lua
 TrainerFilter.lua
 SessionTracker.lua
+BankViewer.lua
 NearbyQuests.lua
 Arrow.lua
 QuestMobs.lua

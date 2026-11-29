@@ -290,16 +290,17 @@ local function ShowQuestTooltip(anchor, row)
         end
     end
 
-    -- Parti ilerlemesi varsa goster (Faz 3)
-    if ns.PartySync and row.questID and row.questID > 0 and row.groupType ~= "available" then
-        local pp = ns.PartySync:GetPartyProgress(row.questID)
-        if pp then
-            local parts = {}
-            for i = 1, #pp do
-                table.insert(parts, pp[i].name .. ": " .. pp[i].text)
-            end
+    -- Parti uyelerinin detayli gorev durumu (alt alta, sinif renkli + renkli durum)
+    if ns.PartySync and row.questID and row.questID > 0 then
+        ns.PartySync:RequestQuestStatus(row.questID)
+        local pRows = ns.PartySync:GetDetailedPartyStatus(row.questID)
+        if pRows and #pRows > 0 then
             GameTooltip:AddLine(" ")
-            GameTooltip:AddLine("Parti: " .. table.concat(parts, ", "), 0.55, 0.85, 1.0, true)
+            GameTooltip:AddLine(string.format("Parti Durumu (%d kisi):", #pRows), 0.55, 0.85, 1.0)
+            for i = 1, #pRows do
+                local pr = pRows[i]
+                GameTooltip:AddDoubleLine("  " .. pr.name, pr.label, pr.cr, pr.cg, pr.cb, pr.lr, pr.lg, pr.lb)
+            end
         end
     end
 

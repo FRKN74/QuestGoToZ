@@ -410,7 +410,11 @@ local function CreateConfigFrame()
         function() return ns.db.showThreatMeter end,
         function(v) ns.db.showThreatMeter = v end
     )
-    CreateCheckbox(f, modBox, "Cerceveleri kilitle", 206, -98,
+    CreateCheckbox(f, modBox, "Cantada Banka Goster", 206, -98,
+        function() return ns.db.showOfflineBank ~= false end,
+        function(v) ns.db.showOfflineBank = v end
+    )
+    CreateCheckbox(f, modBox, "Cerceveleri kilitle", 206, -122,
         function() return ns.db.locked end,
         function(v) ns.db.locked = v end
     )
@@ -932,6 +936,10 @@ SlashCmdList["QUESTGOTOZ"] = function(msg)
     elseif cmd == "sayac" or cmd == "farm" or cmd == "session" then
         if ns.SessionTracker then
             ns.SessionTracker:Toggle()
+        end
+    elseif cmd == "banka" or cmd == "bank" then
+        if ns.BankViewer then
+            ns.BankViewer:Toggle()
         end
     else
         Config:Toggle()

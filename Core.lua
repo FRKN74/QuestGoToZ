@@ -1,7 +1,7 @@
 local addonName, ns = ...
 
 ns.name = addonName
-ns.version = "1.4.0"
+ns.version = "1.4.1"
 
 -- Varsayilan SavedVariables profil ayarlari
 ns.DEFAULTS = {
@@ -45,6 +45,7 @@ ns.DEFAULTS = {
     gearQuestMinimapAngle = 279, -- Minimap buton acisi (GearAdvisor yaninda)
     showTrainerFilter = true,    -- Meslek egitmeni (Trainer) penceresinde kategori/arama filtresi
     showSessionTracker = true,   -- Farm / Grind oturum sayaci (Sure, Mob, XP, Altin, Loot)
+    showOfflineBank = true,      -- Cantada cevrimdisi Banka gosterici (Blizzard stili)
     gearMinimapAngle = 252,      -- Minimap buton acisi (OneForAll yaninda)
     gearSortMode = "ilvl",       -- "ilvl" veya "price"
     threatOnlyInCombat = false,  -- Sadece tehdit/savas varken goster
