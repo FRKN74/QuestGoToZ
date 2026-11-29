@@ -373,55 +373,59 @@ local function CreateConfigFrame()
     -- =================================================================
     local p1 = panels[1]
 
-    local modBox = CreateGroupBox(p1, "Ana Moduller (Ac / Kapat)", 0, 136)
-    CreateCheckbox(f, modBox, "Gorev Modulu (Tumu)", 10, -28,
+    local modBox = CreateGroupBox(p1, "Ana Moduller (Ac / Kapat)", 0, 156)
+    CreateCheckbox(f, modBox, "Gorev Modulu (Tumu)", 10, -26,
         function() return ns.db.enableQuestModule ~= false end,
         function(v) ns.db.enableQuestModule = v end
     )
-    CreateCheckbox(f, modBox, "Solda 5'li Grup (Heal)", 10, -54,
+    CreateCheckbox(f, modBox, "Solda 5'li Grup (Heal)", 10, -50,
         function() return ns.db.showPartyFrames end,
         function(v) ns.db.showPartyFrames = v end
     )
-    CreateCheckbox(f, modBox, "Tank Aggro Renkleri", 10, -80,
+    CreateCheckbox(f, modBox, "Tank Aggro Renkleri", 10, -74,
         function() return ns.db.tankThreatColors end,
         function(v)
             ns.db.tankThreatColors = v
             if ns.QuestMobs then ns.QuestMobs:RefreshThreatColors() end
         end
     )
-    CreateCheckbox(f, modBox, "Hasar Yazilari (Metin2)", 10, -106,
+    CreateCheckbox(f, modBox, "Hasar Yazilari (Metin2)", 10, -98,
         function() return ns.db.showCombatText end,
         function(v) ns.db.showCombatText = v end
     )
+    CreateCheckbox(f, modBox, "Oturum Sayaci (Farm/XP)", 10, -122,
+        function() return ns.db.showSessionTracker end,
+        function(v) ns.db.showSessionTracker = v end
+    )
 
-    CreateCheckbox(f, modBox, "Gorev listesini goster", 206, -28,
+    CreateCheckbox(f, modBox, "Gorev listesini goster", 206, -26,
         function() return ns.db.showQuestList ~= false end,
         function(v) ns.db.showQuestList = v end
     )
-    CreateCheckbox(f, modBox, "Ust-orta aktif kart", 206, -54,
+    CreateCheckbox(f, modBox, "Ust-orta aktif kart", 206, -50,
         function() return ns.db.showBanner end,
         function(v) ns.db.showBanner = v end
     )
-    CreateCheckbox(f, modBox, "Threat / DMG Meter", 206, -80,
+    CreateCheckbox(f, modBox, "Threat / DMG Meter", 206, -74,
         function() return ns.db.showThreatMeter end,
         function(v) ns.db.showThreatMeter = v end
     )
-    CreateCheckbox(f, modBox, "Cerceveleri kilitle", 206, -106,
+    CreateCheckbox(f, modBox, "Cerceveleri kilitle", 206, -98,
         function() return ns.db.locked end,
         function(v) ns.db.locked = v end
     )
 
-    local lookBox = CreateGroupBox(p1, "Gorunum", -146, 84)
+    local lookBox = CreateGroupBox(p1, "Gorunum", -164, 74)
     CreateSlider(f, lookBox, "QuestGoToZAlphaSlider", "Panel Opakligi",
-        10, 95, 5, 16, -42, 240, "%",
+        10, 95, 5, 16, -38, 240, "%",
         function() return ns.db.panelAlpha or 35 end,
         function(v) ns.db.panelAlpha = v end
     )
 
-    local profBox = CreateGroupBox(p1, "Profiller", -240, 74)
+    local profBox = CreateGroupBox(p1, "Profiller", -246, 70)
     local profLabel = profBox:CreateFontString(nil, "OVERLAY")
     StyleFont(profLabel, 12, 0.90, 0.94, 1.0)
-    profLabel:SetPoint("TOPLEFT", profBox, "TOPLEFT", 12, -38)
+    profLabel:SetPoint("TOPLEFT", profBox, "TOPLEFT", 12, -36)
     profLabel:SetText("Aktif Profil:")
 
     local profCycleBtn = CreateModernActionBtn(profBox, 146, 22, "Varsayilan", function()
@@ -462,13 +466,13 @@ local function CreateConfigFrame()
     end)
     delProfBtn:SetPoint("LEFT", newProfBtn, "RIGHT", 6, 0)
 
-    local cmdBox = CreateGroupBox(p1, "Hizli Komutlar", -324, 72)
+    local cmdBox = CreateGroupBox(p1, "Hizli Komutlar", -324, 70)
     local cmdInfo = cmdBox:CreateFontString(nil, "OVERLAY")
     StyleFont(cmdInfo, 11, 0.78, 0.84, 0.92)
     cmdInfo:SetPoint("TOPLEFT", cmdBox, "TOPLEFT", 12, -30)
     cmdInfo:SetWidth(382)
     cmdInfo:SetJustifyH("LEFT")
-    cmdInfo:SetText("/frkn gorev | /frkn grup | /frkn dmg | /frkn threat\n/frkn list | /frkn kart | /frkn lock | /frkn quiet | /frkn testdmg")
+    cmdInfo:SetText("/frkn gorev | /frkn grup | /frkn dmg | /frkn gear | /frkn gq\n/frkn sayac | /frkn list | /frkn lock | /frkn quiet | /frkn testdmg")
 
     -- =================================================================
     -- KATEGORI 2: Gorev & Harita
@@ -664,7 +668,7 @@ local function CreateConfigFrame()
         function(v) ns.db.threatIncludePets = v end
     )
 
-    local bagBox = CreateGroupBox(p3, "Levelling Rahatligi & Canta Uyarilari", -266, 112)
+    local bagBox = CreateGroupBox(p3, "Levelling Rahatligi & Yardimcilar", -266, 134)
     CreateCheckbox(f, bagBox, "Cantada daha iyi esya oku", 10, -28,
         function() return ns.db.showUpgradeArrows end,
         function(v) ns.db.showUpgradeArrows = v end
@@ -677,6 +681,10 @@ local function CreateConfigFrame()
         function() return ns.db.durabilityAlert end,
         function(v) ns.db.durabilityAlert = v end
     )
+    CreateCheckbox(f, bagBox, "Meslek Egitmeni Filtresi", 10, -106,
+        function() return ns.db.showTrainerFilter ~= false end,
+        function(v) ns.db.showTrainerFilter = v end
+    )
     CreateCheckbox(f, bagBox, "En yakin hizmetler", 206, -28,
         function() return ns.db.showNearestServices end,
         function(v) ns.db.showNearestServices = v end
@@ -688,6 +696,13 @@ local function CreateConfigFrame()
     CreateCheckbox(f, bagBox, "AH Ekipman Ekrani (Minimap)", 206, -80,
         function() return ns.db.showGearAdvisorBtn ~= false end,
         function(v) ns.db.showGearAdvisorBtn = v end
+    )
+    CreateCheckbox(f, bagBox, "GearQuest (Av + Tooltip +%)", 206, -106,
+        function() return ns.db.showGearQuestBtn ~= false end,
+        function(v)
+            ns.db.showGearQuestBtn = v
+            ns.db.gearQuestTooltip = v
+        end
     )
 
     -- =================================================================
@@ -794,12 +809,19 @@ local function CreateConfigFrame()
             width = ns.DEFAULTS.threatSize.width,
             height = ns.DEFAULTS.threatSize.height,
         }
+        ns.db.sessionPos = {
+            point = ns.DEFAULTS.sessionPos.point,
+            relativePoint = ns.DEFAULTS.sessionPos.relativePoint,
+            x = ns.DEFAULTS.sessionPos.x,
+            y = ns.DEFAULTS.sessionPos.y,
+        }
         if ns.Arrow then ns.Arrow:ApplyPosition() end
         if ns.Nearby then ns.Nearby:ApplyPosition() end
         if ns.Comfort then ns.Comfort:ApplyQuestItemPosition() end
         if ns.SmartQuest then ns.SmartQuest:ApplyBannerPosition() end
         if ns.PartyFrames then ns.PartyFrames:ApplyPosition() end
         if ns.ThreatMeter then ns.ThreatMeter:ApplyPosition() end
+        if ns.SessionTracker then ns.SessionTracker:ApplyPosition() end
         ns:Print("Cerceve konumlari ve boyutlari sifirlandi.")
     end)
     resetPosBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 14)
@@ -902,6 +924,14 @@ SlashCmdList["QUESTGOTOZ"] = function(msg)
     elseif cmd == "gear" or cmd == "ekipman" or cmd == "ah" then
         if ns.GearAdvisor then
             ns.GearAdvisor:Toggle()
+        end
+    elseif cmd == "gq" or cmd == "gearquest" or cmd == "av" then
+        if ns.GearQuest then
+            ns.GearQuest:Toggle()
+        end
+    elseif cmd == "sayac" or cmd == "farm" or cmd == "session" then
+        if ns.SessionTracker then
+            ns.SessionTracker:Toggle()
         end
     else
         Config:Toggle()

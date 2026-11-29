@@ -1,7 +1,7 @@
 local addonName, ns = ...
 
 ns.name = addonName
-ns.version = "1.3.3"
+ns.version = "1.4.0"
 
 -- Varsayilan SavedVariables profil ayarlari
 ns.DEFAULTS = {
@@ -38,6 +38,13 @@ ns.DEFAULTS = {
     tankThreatColors = true,     -- Tank aggro nameplate renkleri (bende=yesil, degil=kirmizi)
     showThreatMeter = true,      -- Bagimsiz Threat & Damage Meter penceresi
     showGearAdvisorBtn = true,   -- OneForAll yaninda AH Ekipman Yukseltme butonu
+    showGearQuestBtn = true,     -- GearQuest (Zindan/AH Stat Puanli Av) minimap butonu
+    gearQuestRole = "auto",      -- "auto", "tank", "dps", "heal"
+    gearQuestTooltip = true,     -- Esya tooltip'inde stat yukseltme puani (+%) goster
+    gearQuestToast = true,       -- Avlanan esya dustugunde ekran ustunde Toast bildirimi
+    gearQuestMinimapAngle = 279, -- Minimap buton acisi (GearAdvisor yaninda)
+    showTrainerFilter = true,    -- Meslek egitmeni (Trainer) penceresinde kategori/arama filtresi
+    showSessionTracker = true,   -- Farm / Grind oturum sayaci (Sure, Mob, XP, Altin, Loot)
     gearMinimapAngle = 252,      -- Minimap buton acisi (OneForAll yaninda)
     gearSortMode = "ilvl",       -- "ilvl" veya "price"
     threatOnlyInCombat = false,  -- Sadece tehdit/savas varken goster
@@ -114,6 +121,12 @@ ns.DEFAULTS = {
     threatSize = {
         width = 248,
         height = 176,
+    },
+    sessionPos = {
+        point = "BOTTOMLEFT",
+        relativePoint = "BOTTOMLEFT",
+        x = 20,
+        y = 180,
     },
     layoutVersion = 3,
 }

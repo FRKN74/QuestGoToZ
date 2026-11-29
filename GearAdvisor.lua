@@ -12,6 +12,10 @@ local ahScanBtn = nil
 local charQuickBtn = nil
 local slotButtons = {}
 local listRows = {}
+local tradeRows = {}
+local activeTab = "gear" -- "gear" veya "trade"
+local tradeFilter = "all" -- "all", "vendor", "flip"
+local tradeSort = "profit" -- "profit" veya "pct"
 local selectedSlotID = 5 -- Varsayilan: Gogus (Chest)
 local minLvlFilter = 1
 local maxLvlFilter = 80
@@ -23,6 +27,7 @@ local scanTicker = nil
 local scanIndex = 0
 local scanTotal = 0
 local scanPending = nil
+local scanMarketPending = nil
 
 -- 16 Ekipman Slotu: Sol (8) ve Sag (8) duzeni (C ekrani gibi)
 local SLOT_DEFS = {
@@ -244,6 +249,90 @@ end
 -- =================================================================
 local scanToken = 0
 
+-- Auctionator fiyat veritabanindan piyasa referansi (varsa)
+local function GetAuctionatorMarketPrice(itemID)
+    if type(_G.AUCTIONATOR_PRICE_DATABASE) ~= "table" then return nil end
+    local idStr = tostring(itemID)
+    for realmK, realmTbl in pairs(_G.AUCTIONATOR_PRICE_DATABASE) do
+        if type(realmTbl) == "table" and realmK ~= "__dbversion" then
+            local entry = realmTbl[idStr]
+            if type(entry) == "table" and ns:IsSafeNumber(entry.m) and entry.m > 0 then
+                return entry.m
+            end
+        end
+    end
+    return nil
+end
+
+local function ComputeTradeDeals(marketMap)
+    local deals = {}
+    if type(marketMap) ~= "table" then return deals end
+
+    for itemID, m in pairs(marketMap) do
+        local buy = m.min1 or 0
+        if buy > 0 then
+            -- 1) Risksiz Vendor Kari (NPC satis fiyati > AH alis fiyati)
+            local sellP = m.sellPrice or 0
+            if sellP > buy then
+                local prof = sellP - buy
+                if prof >= 10 then
+                    table.insert(deals, {
+                        id = itemID,
+                        kind = "vendor",
+                        name = m.name,
+                        link = m.link,
+                        icon = m.icon,
+                        quality = m.quality or 1,
+                        buy = buy,
+                        sell = sellP,
+                        profit = prof,
+                        pct = math.floor((prof / buy) * 100),
+                        listings = m.count or 1,
+                    })
+                end
+            -- 2) Piyasa Alti Flip (2. en ucuz ilana veya Auctionator ortalamasina gore %15+ net kar)
+            elseif (m.min2 and m.min2 > 0) and (m.count or 0) >= 2 then
+                local refSell = m.min2
+                local auctP = GetAuctionatorMarketPrice(itemID)
+                if auctP and auctP > 0 and auctP < refSell then
+                    refSell = auctP
+                end
+                local afterCut = math.floor(refSell * 0.95) -- %5 AH kesintisi dusulur
+                local prof = afterCut - buy
+                local pct = math.floor((prof / buy) * 100)
+                if prof >= 1000 and pct >= 15 then -- en az 10s net kar ve %15 marj
+                    table.insert(deals, {
+                        id = itemID,
+                        kind = "flip",
+                        name = m.name,
+                        link = m.link,
+                        icon = m.icon,
+                        quality = m.quality or 1,
+                        buy = buy,
+                        sell = refSell,
+                        profit = prof,
+                        pct = pct,
+                        listings = m.count or 2,
+                    })
+                end
+            end
+        end
+    end
+
+    table.sort(deals, function(a, b)
+        if a.profit ~= b.profit then return a.profit > b.profit end
+        return a.pct > b.pct
+    end)
+
+    -- En iyi 120 firsati sakla (SavedVariables sismesin)
+    if #deals > 120 then
+        for i = #deals, 121, -1 do
+            deals[i] = nil
+        end
+    end
+    return deals
+end
+
 local function FinishScan(msgOverride)
     if scanTicker then
         scanTicker:Cancel()
@@ -253,18 +342,21 @@ local function FinishScan(msgOverride)
     if scanPending then
         local cnt = 0
         for _ in pairs(scanPending) do cnt = cnt + 1 end
-        if cnt > 0 then
+        local deals = ComputeTradeDeals(scanMarketPending)
+        if cnt > 0 or #deals > 0 then
             local store = GetAHStore(true)
             if store then
                 local okT, now = ns:SafeGlobal("time")
                 store.t = (okT and ns:IsSafeNumber(now)) and now or 0
                 store.items = scanPending
+                store.deals = deals
             end
-            ns:Print(string.format("AH taramasi tamamlandi: %d giyilebilir esya kaydedildi.", cnt))
+            ns:Print(string.format("AH taramasi bitti: %d ekipman, %d karli ticaret firsati bulundu.", cnt, #deals))
         elseif msgOverride then
             ns:Print(msgOverride)
         end
         scanPending = nil
+        scanMarketPending = nil
     elseif msgOverride then
         ns:Print(msgOverride)
     end
@@ -370,40 +462,75 @@ local function ProcessScanBatch()
 
         local batchEnd = math.min(scanTotal, scanIndex + 600)
         for i = scanIndex, batchEnd - 1 do
-            local ok, name, texture, _, quality, _, repLevel, _, _, _, buyout, _, _, _, _, _, _, itemID = pcall(ah.GetReplicateItemInfo, i)
-            if ok and ns:IsSafeNumber(itemID) and itemID > 0 and ns:IsSafeNumber(buyout) and buyout > 0 and ns:IsSafeNumber(quality) and quality >= 2 then
-                -- GetItemInfoInstant ANINDA calisir (cache bekleyip nil donmez!)
-                local okInst, _, _, _, equipLoc, instIcon, classID, subClassID = ns:TrySafeC("C_Item", "GetItemInfoInstant", itemID)
-                if not okInst then
-                    okInst, _, _, _, equipLoc, instIcon, classID, subClassID = ns:SafeGlobal("GetItemInfoInstant", itemID)
-                end
-                if okInst and (classID == 2 or classID == 4) and ns:IsSafeString(equipLoc) and equipLoc ~= "" then
-                    local okL, link = pcall(ah.GetReplicateItemLink, i)
-                    local itemRef = (okL and ns:IsSafeString(link)) and link or ("item:" .. itemID)
-                    local okInfo, iName, iLink, iQual, iLvl, reqLvl = ns:TrySafeC("C_Item", "GetItemInfo", itemRef)
-                    if not okInfo then
-                        okInfo, iName, iLink, iQual, iLvl, reqLvl = ns:SafeGlobal("GetItemInfo", itemRef)
-                    end
-                    local finalLink = (okInfo and ns:IsSafeString(iLink)) and iLink or itemRef
-                    local realIlvl = GetSafeItemLevel(finalLink)
-                    if realIlvl <= 0 and okInfo and ns:IsSafeNumber(iLvl) then realIlvl = iLvl end
-                    local finalReq = (okInfo and ns:IsSafeNumber(reqLvl) and reqLvl > 0) and reqLvl or (ns:IsSafeNumber(repLevel) and repLevel or 1)
+            local ok, name, texture, stackCount, quality, _, repLevel, _, _, _, buyout, _, _, _, _, _, _, itemID = pcall(ah.GetReplicateItemInfo, i)
+            if ok and ns:IsSafeNumber(itemID) and itemID > 0 and ns:IsSafeNumber(buyout) and buyout > 0 then
+                local cnt = (ns:IsSafeNumber(stackCount) and stackCount > 0) and stackCount or 1
+                local unitPrice = math.floor(buyout / cnt)
+                local okL, link = pcall(ah.GetReplicateItemLink, i)
+                local itemRef = (okL and ns:IsSafeString(link)) and link or ("item:" .. itemID)
 
-                    local existing = scanPending[itemID]
-                    if not existing or buyout < existing.price then
-                        scanPending[itemID] = {
-                            id = itemID,
-                            link = finalLink,
-                            name = (okInfo and ns:IsSafeString(iName)) and iName or (ns:IsSafeString(name) and name) or ("Esya #" .. itemID),
-                            icon = instIcon or texture or "Interface\\Icons\\INV_Misc_QuestionMark",
-                            quality = (okInfo and ns:IsSafeNumber(iQual)) and iQual or quality,
-                            ilvl = realIlvl or 0,
-                            reqLvl = finalReq,
-                            equipLoc = equipLoc,
-                            classID = classID,
-                            subClassID = ns:IsSafeNumber(subClassID) and subClassID or 0,
-                            price = buyout,
+                -- 1) Ticaret / Kar analizi icin tum urunlerin en ucuz 2 birim fiyatini topla
+                if scanMarketPending and unitPrice > 0 then
+                    local m = scanMarketPending[itemID]
+                    if not m then
+                        local okInfoM, iNameM, iLinkM, iQualM, _, _, _, _, _, _, iIconM, sellPrice = ns:TrySafeC("C_Item", "GetItemInfo", itemRef)
+                        if not okInfoM then
+                            okInfoM, iNameM, iLinkM, iQualM, _, _, _, _, _, _, iIconM, sellPrice = ns:SafeGlobal("GetItemInfo", itemRef)
+                        end
+                        m = {
+                            min1 = unitPrice,
+                            min2 = nil,
+                            count = 1,
+                            name = (okInfoM and ns:IsSafeString(iNameM)) and iNameM or (ns:IsSafeString(name) and name) or ("Esya #" .. itemID),
+                            link = (okInfoM and ns:IsSafeString(iLinkM)) and iLinkM or itemRef,
+                            icon = (okInfoM and iIconM) or texture or "Interface\\Icons\\INV_Misc_QuestionMark",
+                            quality = (okInfoM and ns:IsSafeNumber(iQualM)) and iQualM or (ns:IsSafeNumber(quality) and quality or 1),
+                            sellPrice = (okInfoM and ns:IsSafeNumber(sellPrice)) and sellPrice or 0,
                         }
+                        scanMarketPending[itemID] = m
+                    else
+                        m.count = m.count + 1
+                        if unitPrice < m.min1 then
+                            m.min2 = m.min1
+                            m.min1 = unitPrice
+                        elseif not m.min2 or unitPrice < m.min2 then
+                            m.min2 = unitPrice
+                        end
+                    end
+                end
+
+                -- 2) Ekipman yukseltme icin giyilebilir esyalari topla (quality >= 2)
+                if ns:IsSafeNumber(quality) and quality >= 2 then
+                    local okInst, _, _, _, equipLoc, instIcon, classID, subClassID = ns:TrySafeC("C_Item", "GetItemInfoInstant", itemID)
+                    if not okInst then
+                        okInst, _, _, _, equipLoc, instIcon, classID, subClassID = ns:SafeGlobal("GetItemInfoInstant", itemID)
+                    end
+                    if okInst and (classID == 2 or classID == 4) and ns:IsSafeString(equipLoc) and equipLoc ~= "" then
+                        local okInfo, iName, iLink, iQual, iLvl, reqLvl = ns:TrySafeC("C_Item", "GetItemInfo", itemRef)
+                        if not okInfo then
+                            okInfo, iName, iLink, iQual, iLvl, reqLvl = ns:SafeGlobal("GetItemInfo", itemRef)
+                        end
+                        local finalLink = (okInfo and ns:IsSafeString(iLink)) and iLink or itemRef
+                        local realIlvl = GetSafeItemLevel(finalLink)
+                        if realIlvl <= 0 and okInfo and ns:IsSafeNumber(iLvl) then realIlvl = iLvl end
+                        local finalReq = (okInfo and ns:IsSafeNumber(reqLvl) and reqLvl > 0) and reqLvl or (ns:IsSafeNumber(repLevel) and repLevel or 1)
+
+                        local existing = scanPending[itemID]
+                        if not existing or buyout < existing.price then
+                            scanPending[itemID] = {
+                                id = itemID,
+                                link = finalLink,
+                                name = (okInfo and ns:IsSafeString(iName)) and iName or (ns:IsSafeString(name) and name) or ("Esya #" .. itemID),
+                                icon = instIcon or texture or "Interface\\Icons\\INV_Misc_QuestionMark",
+                                quality = (okInfo and ns:IsSafeNumber(iQual)) and iQual or quality,
+                                ilvl = realIlvl or 0,
+                                reqLvl = finalReq,
+                                equipLoc = equipLoc,
+                                classID = classID,
+                                subClassID = ns:IsSafeNumber(subClassID) and subClassID or 0,
+                                price = buyout,
+                            }
+                        end
                     end
                 end
             end
@@ -440,6 +567,7 @@ local function BeginReadingReplicateData()
     scanIndex = 0
     scanTotal = total
     scanPending = {}
+    scanMarketPending = {}
 
     if _G.C_Timer and type(_G.C_Timer.NewTicker) == "function" then
         scanTicker = _G.C_Timer.NewTicker(0.02, ProcessScanBatch)
@@ -576,17 +704,32 @@ local function EnsureMainFrame()
     f:SetBackdropColor(0.03, 0.05, 0.09, 0.92)
     f:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.24)
 
-    -- Ust Baslik
+    -- Ust Baslik + 2 Sekme (Ekipman Yukseltme | AH Ticaret)
     local title = f:CreateFontString(nil, "OVERLAY")
-    StyleFont(title, 15, 1.0, 0.86, 0.35)
+    StyleFont(title, 14, 1.0, 0.86, 0.35)
     title:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -10)
-    title:SetText("Karakter & AH Ekipman Yukseltme")
+    title:SetText("QuestGoToZ AH")
+
+    local tabGearBtn = CreateActionBtn(f, 132, 20, "Ekipman Yukseltme", function()
+        activeTab = "gear"
+        GearAdvisor:RefreshAll()
+    end)
+    tabGearBtn:SetPoint("LEFT", title, "RIGHT", 14, 0)
+    f.tabGearBtn = tabGearBtn
+
+    local tabTradeBtn = CreateActionBtn(f, 124, 20, "AH Ticaret (Kar)", function()
+        activeTab = "trade"
+        GearAdvisor:RefreshAll()
+    end)
+    tabTradeBtn:SetPoint("LEFT", tabGearBtn, "RIGHT", 6, 0)
+    f.tabTradeBtn = tabTradeBtn
 
     local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
     closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -3, -3)
 
     -- Ust Kontrol Cubugu (Level Araligi + Siralama + AH Tara)
     local bar = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    f.gearBar = bar
     bar:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -34)
     bar:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -34)
     bar:SetHeight(32)
@@ -688,6 +831,7 @@ local function EnsureMainFrame()
 
     -- SOL PANEL: 3D Karakter + 16 Slot
     local leftPanel = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    f.leftPanel = leftPanel
     leftPanel:SetPoint("TOPLEFT", bar, "BOTTOMLEFT", 0, -8)
     leftPanel:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 12, 12)
     leftPanel:SetWidth(308)
@@ -835,6 +979,7 @@ local function EnsureMainFrame()
 
     -- SAG PANEL: Secili Slotun AH Yukseltme Listesi
     local rightPanel = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    f.rightPanel = rightPanel
     rightPanel:SetPoint("TOPLEFT", leftPanel, "TOPRIGHT", 8, 0)
     rightPanel:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 12)
     rightPanel:SetBackdrop({
@@ -887,6 +1032,118 @@ local function EnsureMainFrame()
     StyleFont(footerHint, 10, 0.65, 0.72, 0.82)
     footerHint:SetPoint("BOTTOMLEFT", rightPanel, "BOTTOMLEFT", 10, 7)
     footerHint:SetText("Sol tik: Karakterde dene (+AH aciksa ara)  |  Shift+Tik: Link")
+
+    -- =================================================================
+    -- SEKME 2: AH TICARET (KAR) PANELI — Vendor Kari + Piyasa Alti Flip
+    -- =================================================================
+    local tradePanel = CreateFrame("Frame", nil, f)
+    tradePanel:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -34)
+    tradePanel:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 12)
+    tradePanel:Hide()
+    f.tradePanel = tradePanel
+
+    local tBar = CreateFrame("Frame", nil, tradePanel, "BackdropTemplate")
+    tBar:SetPoint("TOPLEFT", tradePanel, "TOPLEFT", 0, 0)
+    tBar:SetPoint("TOPRIGHT", tradePanel, "TOPRIGHT", 0, 0)
+    tBar:SetHeight(32)
+    tBar:SetBackdrop({
+        bgFile = WHITE_TEX,
+        edgeFile = WHITE_TEX,
+        edgeSize = 1,
+        insets = { left = 1, right = 1, top = 1, bottom = 1 },
+    })
+    tBar:SetBackdropColor(0.06, 0.09, 0.15, 0.80)
+    tBar:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.14)
+
+    local tFilterBtn = CreateActionBtn(tBar, 134, 20, "Tur: Tumu", function()
+        if tradeFilter == "all" then
+            tradeFilter = "vendor"
+        elseif tradeFilter == "vendor" then
+            tradeFilter = "flip"
+        else
+            tradeFilter = "all"
+        end
+        GearAdvisor:RefreshAll()
+    end)
+    tFilterBtn:SetPoint("LEFT", tBar, "LEFT", 8, 0)
+    f.tFilterBtn = tFilterBtn
+
+    local tSortBtn = CreateActionBtn(tBar, 114, 20, "Sirala: Net Kar", function()
+        tradeSort = (tradeSort == "pct") and "profit" or "pct"
+        GearAdvisor:RefreshAll()
+    end)
+    tSortBtn:SetPoint("LEFT", tFilterBtn, "RIGHT", 6, 0)
+    f.tSortBtn = tSortBtn
+
+    local tScanBtn = CreateActionBtn(tBar, 72, 20, "AH Tara", function()
+        GearAdvisor:StartAHScan()
+    end)
+    tScanBtn:SetPoint("RIGHT", tBar, "RIGHT", -8, 0)
+
+    local tStatus = tBar:CreateFontString(nil, "OVERLAY")
+    StyleFont(tStatus, 10, 0.72, 0.82, 0.92)
+    tStatus:SetPoint("RIGHT", tScanBtn, "LEFT", -8, 0)
+    tStatus:SetJustifyH("RIGHT")
+    f.tStatus = tStatus
+
+    local tBox = CreateFrame("Frame", nil, tradePanel, "BackdropTemplate")
+    tBox:SetPoint("TOPLEFT", tBar, "BOTTOMLEFT", 0, -8)
+    tBox:SetPoint("BOTTOMRIGHT", tradePanel, "BOTTOMRIGHT", 0, 0)
+    tBox:SetBackdrop({
+        bgFile = WHITE_TEX,
+        edgeFile = WHITE_TEX,
+        edgeSize = 1,
+        insets = { left = 1, right = 1, top = 1, bottom = 1 },
+    })
+    tBox:SetBackdropColor(0.05, 0.08, 0.13, 0.75)
+    tBox:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.12)
+
+    local tHdr = tBox:CreateFontString(nil, "OVERLAY")
+    StyleFont(tHdr, 11, 1.0, 0.86, 0.35)
+    tHdr:SetPoint("TOPLEFT", tBox, "TOPLEFT", 10, -8)
+    tHdr:SetText("Esya & Strateji")
+    local tHdrMid = tBox:CreateFontString(nil, "OVERLAY")
+    StyleFont(tHdrMid, 11, 0.80, 0.86, 0.94)
+    tHdrMid:SetPoint("TOP", tBox, "TOP", 48, -8)
+    tHdrMid:SetText("AH Alis  ->  Hedef Satis")
+    local tHdrRight = tBox:CreateFontString(nil, "OVERLAY")
+    StyleFont(tHdrRight, 11, 0.35, 1.0, 0.50)
+    tHdrRight:SetPoint("TOPRIGHT", tBox, "TOPRIGHT", -12, -8)
+    tHdrRight:SetText("Tahmini Net Kar (%5 kesinti haric)")
+
+    local tSep = tBox:CreateTexture(nil, "ARTWORK")
+    tSep:SetHeight(1)
+    tSep:SetPoint("TOPLEFT", tBox, "TOPLEFT", 8, -25)
+    tSep:SetPoint("TOPRIGHT", tBox, "TOPRIGHT", -8, -25)
+    tSep:SetColorTexture(1.0, 1.0, 1.0, 0.12)
+
+    local tScroll = CreateFrame("ScrollFrame", "QuestGoToZTradeScroll", tBox)
+    tScroll:SetPoint("TOPLEFT", tBox, "TOPLEFT", 6, -29)
+    tScroll:SetPoint("BOTTOMRIGHT", tBox, "BOTTOMRIGHT", -6, 24)
+    tScroll:EnableMouseWheel(true)
+
+    local tChild = CreateFrame("Frame", nil, tScroll)
+    tChild:SetSize(650, 1)
+    tScroll:SetScrollChild(tChild)
+    tScroll:SetScript("OnMouseWheel", function(selfS, delta)
+        local cur = selfS:GetVerticalScroll() or 0
+        local maxS = selfS:GetVerticalScrollRange() or 0
+        selfS:SetVerticalScroll(math.max(0, math.min(maxS, cur - delta * 76)))
+    end)
+    f.tScroll = tScroll
+    f.tChild = tChild
+
+    local tEmpty = tBox:CreateFontString(nil, "OVERLAY")
+    StyleFont(tEmpty, 11, 0.72, 0.78, 0.88)
+    tEmpty:SetPoint("CENTER", tScroll, "CENTER", 0, 10)
+    tEmpty:SetWidth(460)
+    tEmpty:SetJustifyH("CENTER")
+    f.tEmpty = tEmpty
+
+    local tFoot = tBox:CreateFontString(nil, "OVERLAY")
+    StyleFont(tFoot, 10, 0.65, 0.72, 0.82)
+    tFoot:SetPoint("BOTTOMLEFT", tBox, "BOTTOMLEFT", 10, 6)
+    tFoot:SetText("Sol tik: AH aciksa urunu direkt ara  |  Shift+Tik: Link  |  [VENDOR] = NPC'ye satarak %100 risksiz kar")
 
     f:SetScript("OnShow", function()
         if not filterInitialized then
@@ -997,8 +1254,244 @@ local function GetOrCreateListRow(parent, idx)
     return row
 end
 
+local function GetOrCreateTradeRow(parent, idx)
+    local row = tradeRows[idx]
+    if row then return row end
+
+    row = CreateFrame("Button", nil, parent, "BackdropTemplate")
+    row:SetSize(650, 34)
+    row:SetBackdrop({
+        bgFile = WHITE_TEX,
+        edgeFile = WHITE_TEX,
+        edgeSize = 1,
+        insets = { left = 1, right = 1, top = 1, bottom = 1 },
+    })
+    row:SetBackdropColor(0.07, 0.10, 0.16, 0.78)
+    row:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.10)
+
+    local icon = row:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(26, 26)
+    icon:SetPoint("LEFT", row, "LEFT", 5, 0)
+    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    row.icon = icon
+
+    local badge = row:CreateFontString(nil, "OVERLAY")
+    StyleFont(badge, 10, 0.35, 1.0, 0.50)
+    badge:SetPoint("LEFT", icon, "RIGHT", 6, 0)
+    badge:SetWidth(58)
+    badge:SetJustifyH("LEFT")
+    row.badge = badge
+
+    local nameTxt = row:CreateFontString(nil, "OVERLAY")
+    StyleFont(nameTxt, 11, 1, 1, 1)
+    nameTxt:SetPoint("LEFT", badge, "RIGHT", 2, 0)
+    nameTxt:SetWidth(205)
+    nameTxt:SetJustifyH("LEFT")
+    nameTxt:SetWordWrap(false)
+    row.nameTxt = nameTxt
+
+    local midTxt = row:CreateFontString(nil, "OVERLAY")
+    StyleFont(midTxt, 11, 0.88, 0.92, 0.98)
+    midTxt:SetPoint("LEFT", nameTxt, "RIGHT", 6, 0)
+    midTxt:SetWidth(195)
+    midTxt:SetJustifyH("CENTER")
+    row.midTxt = midTxt
+
+    local profTxt = row:CreateFontString(nil, "OVERLAY")
+    StyleFont(profTxt, 11, 0.30, 1.0, 0.45)
+    profTxt:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+    profTxt:SetJustifyH("RIGHT")
+    row.profTxt = profTxt
+
+    row:SetScript("OnEnter", function(selfR)
+        selfR:SetBackdropBorderColor(0.35, 1.0, 0.55, 0.80)
+        if GameTooltip and selfR.deal and selfR.deal.link then
+            GameTooltip:SetOwner(selfR, "ANCHOR_LEFT")
+            pcall(GameTooltip.SetHyperlink, GameTooltip, selfR.deal.link)
+            GameTooltip:Show()
+        end
+    end)
+    row:SetScript("OnLeave", function(selfR)
+        selfR:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.10)
+        if GameTooltip then GameTooltip:Hide() end
+    end)
+    row:SetScript("OnClick", function(selfR)
+        local d = selfR.deal
+        if not d then return end
+        if type(_G.IsShiftKeyDown) == "function" and _G.IsShiftKeyDown() and type(_G.ChatEdit_InsertLink) == "function" then
+            pcall(_G.ChatEdit_InsertLink, d.link)
+            return
+        end
+        if _G.AuctionHouseFrame and _G.AuctionHouseFrame:IsShown() and _G.C_AuctionHouse and type(_G.C_AuctionHouse.SendBrowseQuery) == "function" then
+            pcall(_G.C_AuctionHouse.SendBrowseQuery, {
+                searchString = d.name or "",
+                sorts = {},
+                filters = {},
+            })
+            ns:Print("AH'de araniyor: " .. (d.link or d.name or ""))
+        else
+            ns:Print("Satin almak icin Auction House (Muzayede Evi) acikken tiklayin: " .. (d.link or d.name or ""))
+        end
+    end)
+
+    row:Hide()
+    tradeRows[idx] = row
+    return row
+end
+
+local function RefreshTradePanel()
+    if not mainFrame then return end
+
+    if tradeFilter == "vendor" then
+        mainFrame.tFilterBtn.label:SetText("Tur: Vendor (Risksiz)")
+    elseif tradeFilter == "flip" then
+        mainFrame.tFilterBtn.label:SetText("Tur: Piyasa Alti (Flip)")
+    else
+        mainFrame.tFilterBtn.label:SetText("Tur: Tumu")
+    end
+    mainFrame.tSortBtn.label:SetText(tradeSort == "pct" and "Sirala: Kar %" or "Sirala: Net Kar")
+
+    local store = GetAHStore(false)
+    local rawDeals = (store and type(store.deals) == "table") and store.deals or {}
+
+    -- Eger eski taramadan deals yoksa mevcut store.items + Auctionator'dan aninda hesapla
+    if #rawDeals == 0 and store and type(store.items) == "table" then
+        local quickDeals = {}
+        for itemID, it in pairs(store.items) do
+            if type(it) == "table" and ns:IsSafeNumber(it.price) and it.price > 0 then
+                local okInfo, _, _, _, _, _, _, _, _, _, _, sellPrice = ns:TrySafeC("C_Item", "GetItemInfo", it.link or itemID)
+                if not okInfo then
+                    okInfo, _, _, _, _, _, _, _, _, _, _, sellPrice = ns:SafeGlobal("GetItemInfo", it.link or itemID)
+                end
+                if okInfo and ns:IsSafeNumber(sellPrice) and sellPrice > it.price then
+                    local prof = sellPrice - it.price
+                    table.insert(quickDeals, {
+                        id = itemID,
+                        kind = "vendor",
+                        name = it.name,
+                        link = it.link,
+                        icon = it.icon,
+                        quality = it.quality or 1,
+                        buy = it.price,
+                        sell = sellPrice,
+                        profit = prof,
+                        pct = math.floor((prof / it.price) * 100),
+                        listings = 1,
+                    })
+                else
+                    local auctP = GetAuctionatorMarketPrice(itemID)
+                    if auctP and auctP > it.price then
+                        local afterCut = math.floor(auctP * 0.95)
+                        local prof = afterCut - it.price
+                        local pct = math.floor((prof / it.price) * 100)
+                        if prof >= 1000 and pct >= 15 then
+                            table.insert(quickDeals, {
+                                id = itemID,
+                                kind = "flip",
+                                name = it.name,
+                                link = it.link,
+                                icon = it.icon,
+                                quality = it.quality or 1,
+                                buy = it.price,
+                                sell = auctP,
+                                profit = prof,
+                                pct = pct,
+                                listings = 2,
+                            })
+                        end
+                    end
+                end
+            end
+        end
+        if #quickDeals > 0 then
+            store.deals = quickDeals
+            rawDeals = quickDeals
+        end
+    end
+
+    local list = {}
+    for i = 1, #rawDeals do
+        local d = rawDeals[i]
+        if d and (tradeFilter == "all" or d.kind == tradeFilter) then
+            table.insert(list, d)
+        end
+    end
+
+    table.sort(list, function(a, b)
+        if tradeSort == "pct" then
+            if (a.pct or 0) ~= (b.pct or 0) then return (a.pct or 0) > (b.pct or 0) end
+            return (a.profit or 0) > (b.profit or 0)
+        else
+            if (a.profit or 0) ~= (b.profit or 0) then return (a.profit or 0) > (b.profit or 0) end
+            return (a.pct or 0) > (b.pct or 0)
+        end
+    end)
+
+    mainFrame.tStatus:SetText(string.format("%s | %d firsat", store and FormatAge(store.t) or "Taranmadi", #list))
+
+    if #list == 0 then
+        for i = 1, #tradeRows do tradeRows[i]:Hide() end
+        mainFrame.tEmpty:SetText("Henuz ticaret firsati yok.\nMuzayede Evini (AH) acip 'AH Tara' butonuna basin; risksiz Vendor kari ve piyasa alti Flip firsatlari burada listelenir.")
+        mainFrame.tEmpty:Show()
+        mainFrame.tChild:SetHeight(1)
+        return
+    end
+
+    mainFrame.tEmpty:Hide()
+    local maxShow = math.min(#list, 80)
+    for i = 1, math.max(maxShow, #tradeRows) do
+        local row = (i <= maxShow) and GetOrCreateTradeRow(mainFrame.tChild, i) or tradeRows[i]
+        local d = (i <= maxShow) and list[i] or nil
+        if row and d then
+            row.deal = d
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", mainFrame.tChild, "TOPLEFT", 0, -((i - 1) * 37))
+            row.icon:SetTexture(d.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
+
+            if d.kind == "vendor" then
+                row.badge:SetText("|cff33ff66[VENDOR]|r")
+            else
+                row.badge:SetText("|cffffcc33[FLIP]|r")
+            end
+
+            local r, g, b = GetQualityRGB(d.quality)
+            row.nameTxt:SetText(d.name or "?")
+            row.nameTxt:SetTextColor(r, g, b)
+
+            row.midTxt:SetText(FormatGold(d.buy) .. "  |cff8899aa->|r  " .. FormatGold(d.sell))
+            row.profTxt:SetText(string.format("+%s |cff55ff88(+%d%%)|r", FormatGold(d.profit), d.pct or 0))
+            row:Show()
+        elseif row then
+            row:Hide()
+        end
+    end
+    mainFrame.tChild:SetHeight(maxShow * 37 + 4)
+    mainFrame.tScroll:SetVerticalScroll(0)
+end
+
 function GearAdvisor:RefreshAll()
     if not mainFrame or not mainFrame:IsShown() then return end
+
+    -- Aktif sekme gorunurlugu
+    local isTrade = (activeTab == "trade")
+    mainFrame.gearBar:SetShown(not isTrade)
+    mainFrame.leftPanel:SetShown(not isTrade)
+    mainFrame.rightPanel:SetShown(not isTrade)
+    mainFrame.tradePanel:SetShown(isTrade)
+
+    if isTrade then
+        mainFrame.tabGearBtn:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.18)
+        mainFrame.tabGearBtn.label:SetTextColor(0.80, 0.85, 0.92)
+        mainFrame.tabTradeBtn:SetBackdropBorderColor(0.35, 1.0, 0.50, 0.90)
+        mainFrame.tabTradeBtn.label:SetTextColor(0.35, 1.0, 0.50)
+        RefreshTradePanel()
+        return
+    else
+        mainFrame.tabGearBtn:SetBackdropBorderColor(1.0, 0.85, 0.25, 0.90)
+        mainFrame.tabGearBtn.label:SetTextColor(1.0, 0.88, 0.35)
+        mainFrame.tabTradeBtn:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.18)
+        mainFrame.tabTradeBtn.label:SetTextColor(0.80, 0.85, 0.92)
+    end
 
     local sortMode = (ns.db and ns.db.gearSortMode) or "price_asc"
     if sortMode == "price" or sortMode == "price_asc" then
