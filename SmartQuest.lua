@@ -32,10 +32,7 @@ function SmartQuest:CollectCurrentMapQuests(playerMapID, px, py, mapWidth, mapHe
             return
         end
 
-        local okTitle, title = ns:TrySafeC("C_QuestLog", "GetTitleForQuestID", questID)
-        if not okTitle or not ns:IsSafeString(title) or title == "" then
-            title = "Gorev #" .. tostring(questID)
-        end
+        local title = ns:GetQuestTitle(questID, nil)
 
         local okComp, isComp = ns:TrySafeC("C_QuestLog", "IsComplete", questID)
         local isComplete = (okComp and isComp == true) or false
@@ -226,11 +223,7 @@ function SmartQuest:CollectAvailableLevelingQuests(playerMapID, px, py, mapWidth
         local okTriv, isTriv = ns:TrySafeC("C_QuestLog", "IsQuestTrivial", questID)
         local isTrivial = (okTriv and isTriv == true) or false
 
-        local title = explicitTitle
-        if not ns:IsSafeString(title) or title == "" then
-            local okT, fetched = ns:TrySafeC("C_QuestLog", "GetTitleForQuestID", questID)
-            title = (okT and ns:IsSafeString(fetched) and fetched ~= "") and fetched or ("Gorev #" .. tostring(questID))
-        end
+        local title = ns:GetQuestTitle(questID, explicitTitle)
 
         local isMain = forceMain or ns:IsMainQuest(questID, nil, playerMapID)
         byID[questID] = true
@@ -366,16 +359,29 @@ function SmartQuest:EvaluateAllCandidates(excludeQuestID)
             local compRatio = q.isAvailable and 0.0 or GetQuestCompletionRatio(q.questID, q.isComplete)
             local compScore = wComp * compRatio
 
-            -- Levelling bonuslari: Ana gorevler ve yakindaki alinmamis gorev NPC'leri one cikar;
+            -- Levelling bonuslari: Ana gorevler, Alliance 1-60 zincirleri ve yakindaki alinmamis NPC'ler one cikar;
             -- gri (trivial) gorevler gizlenmez ama en alta iner
             local bonus = 0
+            local chainInfo = nil
+            if ns.LevelingAdvisor and ns.LevelingAdvisor.EvaluateQuestVerdict then
+                local v = ns.LevelingAdvisor:EvaluateQuestVerdict(q.questID, q.mapID)
+                if v then
+                    if xpVal <= 0 and v.xp and v.xp > 0 then
+                        xpVal = v.xp
+                    end
+                    if v.chain then
+                        chainInfo = v.chain
+                    end
+                    bonus = bonus + (v.scoreBonus or 0)
+                end
+            end
             if q.isMain then
                 bonus = bonus + 22
             end
             if q.isAvailable and q.dist <= 300 then
                 bonus = bonus + 18 -- Yakininda almadigin gorev varsa once al, birlikte yap
             end
-            if q.isTrivial then
+            if q.isTrivial and not chainInfo then
                 bonus = bonus - 25
             end
 
@@ -386,6 +392,9 @@ function SmartQuest:EvaluateAllCandidates(excludeQuestID)
                 table.insert(reasons, "Gorevi al")
             elseif q.isComplete then
                 table.insert(reasons, "Teslime hazir")
+            end
+            if chainInfo then
+                table.insert(reasons, string.format("Zincir %d/%d", chainInfo.step, chainInfo.total))
             end
             table.insert(reasons, string.format("%d m", math.floor(q.dist + 0.5)))
             if q.isMain then
@@ -410,6 +419,7 @@ function SmartQuest:EvaluateAllCandidates(excludeQuestID)
                 dist = q.dist,
                 clusterSize = cSize,
                 xp = xpVal,
+                chainInfo = chainInfo,
                 completionRatio = compRatio,
                 isComplete = q.isComplete,
                 isAvailable = q.isAvailable,

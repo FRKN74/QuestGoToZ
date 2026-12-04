@@ -1305,14 +1305,7 @@ local function CollectZoneGroupedQuests(playerMapID, px, py, mapWidth, mapHeight
         end
         foundByID[questID] = true
 
-        if not ns:IsSafeString(title) or title == "" then
-            local okTitle, fetched = ns:TrySafeC("C_QuestLog", "GetTitleForQuestID", questID)
-            if okTitle and ns:IsSafeString(fetched) and fetched ~= "" then
-                title = fetched
-            else
-                title = "Gorev #" .. tostring(questID)
-            end
-        end
+        title = ns:GetQuestTitle(questID, title)
 
         local dist = ComputeDist(qMapID, tx, ty)
         local hasLoc = (ns:IsSafeNumber(qMapID) and ns:IsSafeNumber(tx) and ns:IsSafeNumber(ty) and (tx > 0 or ty > 0))

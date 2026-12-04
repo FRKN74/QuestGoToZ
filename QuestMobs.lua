@@ -360,13 +360,7 @@ local function GetUnitAllQuestInfos(unit)
                     local isCompleted = (completedSafe == true)
                     local progText, progDone = ExtractProgressText(lText)
                     if not isCompleted and not progDone then
-                        local qName = currentQuestTitle
-                        if (not ns:IsSafeString(qName) or qName == "") and ns:IsSafeNumber(currentQuestID) then
-                            local okT, fetched = ns:TrySafeC("C_QuestLog", "GetTitleForQuestID", currentQuestID)
-                            if okT and ns:IsSafeString(fetched) and fetched ~= "" then
-                                qName = fetched
-                            end
-                        end
+                        local qName = ns:IsSafeNumber(currentQuestID) and ns:GetQuestTitle(currentQuestID, currentQuestTitle) or currentQuestTitle
                         if ns:IsSafeString(qName) and qName ~= "" then
                             local dedupeKey = tostring(currentQuestID or qName) .. "|" .. tostring(progText or "")
                             if not seenKeys[dedupeKey] then
@@ -412,7 +406,7 @@ local function FindQuestsForItemName(itemName)
                             local prog = ExtractProgressText(obj.text)
                             table.insert(matches, {
                                 questID = info.questID,
-                                title = info.title or ("Gorev #" .. tostring(info.questID)),
+                                title = ns:GetQuestTitle(info.questID, info.title),
                                 progress = prog or (obj.finished and "Tamam" or nil),
                             })
                             break

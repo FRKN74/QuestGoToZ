@@ -33,7 +33,8 @@ ns.DEFAULTS = {
     levelingMode = true,         -- Levelling gorevleri ile devam (alinmamis yuksek XP + mevcut)
     showBanner = true,           -- Ust-orta AAP tarzi aktif gorev karti
     showUpgradeArrows = true,    -- Cantada daha yuksek ilvl esya icin yesil yukari ok
-    durabilityAlert = true,      -- Zirh dayanikliligi <%30 olunca tamirci uyarisi
+    durabilityAlert = true,      -- Zirh dayanikliligi <%50 olunca ekran ustunde tamir uyarisi
+    autoRepair = true,           -- Tamirci NPC acilinca ekipmanlari otomatik tamir et
     levelUpChecklist = true,     -- Level atlayinca tek satirlik talent/binek/egitmen kontrolu
     tankThreatColors = true,     -- Tank aggro nameplate renkleri (bende=yesil, degil=kirmizi)
     showThreatMeter = true,      -- Bagimsiz Threat & Damage Meter penceresi
@@ -46,6 +47,10 @@ ns.DEFAULTS = {
     showTrainerFilter = true,    -- Meslek egitmeni (Trainer) penceresinde kategori/arama filtresi
     showSessionTracker = true,   -- Farm / Grind oturum sayaci (Sure, Mob, XP, Altin, Loot)
     showOfflineBank = true,      -- Cantada cevrimdisi Banka gosterici (Blizzard stili)
+    showChatTrLink = true,       -- Sohbet mesajlarinda [TR] ceviri linki (Alt+R ile)
+    showTargetAlert = true,      -- Bana nisan alan dusmanlari gosteren kompakt uyari paneli
+    targetAlertEnemiesOnly = true, -- Sadece dusman/saldirilabilir birimleri goster
+    showLevelingAdvisor = true,  -- Alliance 1-60 yuksek XP & zincir gorev danismani (NPC + /frkn rota)
     gearMinimapAngle = 252,      -- Minimap buton acisi (OneForAll yaninda)
     gearSortMode = "ilvl",       -- "ilvl" veya "price"
     threatOnlyInCombat = false,  -- Sadece tehdit/savas varken goster
@@ -128,6 +133,12 @@ ns.DEFAULTS = {
         relativePoint = "BOTTOMLEFT",
         x = 20,
         y = 180,
+    },
+    targetAlertPos = {
+        point = "CENTER",
+        relativePoint = "CENTER",
+        x = -230,
+        y = 110,
     },
     layoutVersion = 3,
 }
@@ -454,6 +465,30 @@ function ns:DeleteProfile(profileName)
     return true
 end
 
+-- WoWTR (QTR_QuestData) kuruluysa gorevin Turkce basligini dondurur; yoksa Blizzard basligini kullanir
+function ns:GetQuestTitle(questID, fallbackTitle)
+    if self:IsSafeNumber(questID) and questID > 0 then
+        local qtr = _G.QTR_QuestData
+        if type(qtr) == "table" then
+            local rec = qtr[tostring(questID)] or qtr[questID]
+            if type(rec) == "table" and self:IsSafeString(rec.Title) and rec.Title ~= "" then
+                return rec.Title
+            end
+        end
+    end
+    if self:IsSafeString(fallbackTitle) and fallbackTitle ~= "" then
+        return fallbackTitle
+    end
+    if self:IsSafeNumber(questID) then
+        local okT, fetched = self:TrySafeC("C_QuestLog", "GetTitleForQuestID", questID)
+        if okT and self:IsSafeString(fetched) and fetched ~= "" then
+            return fetched
+        end
+        return "Gorev #" .. tostring(questID)
+    end
+    return "Gorev"
+end
+
 -- Oyuncunun guncel harita ID, koordinat (0-1) ve harita boyutunu (yarda) dondurur.
 -- Instance vb. alanlarda C_Map.GetPlayerMapPosition nil donerse sessizce nil doner.
 function ns:GetPlayerPosition()
@@ -606,17 +641,67 @@ eventFrame:RegisterEvent("PLAYER_ALIVE")
 eventFrame:RegisterEvent("QUEST_COMPLETE")
 eventFrame:RegisterEvent("BAG_UPDATE_DELAYED")
 eventFrame:RegisterEvent("UPDATE_INVENTORY_DURABILITY")
+pcall(eventFrame.RegisterEvent, eventFrame, "MERCHANT_SHOW")
 eventFrame:RegisterEvent("PLAYER_LEVEL_UP")
 pcall(eventFrame.RegisterEvent, eventFrame, "QUESTLINE_UPDATE")
+pcall(eventFrame.RegisterEvent, eventFrame, "ADDON_ACTION_BLOCKED")
+pcall(eventFrame.RegisterEvent, eventFrame, "ADDON_ACTION_FORBIDDEN")
 
 eventFrame:SetScript("OnEvent", function(_, event, ...)
-    if event == "ADDON_LOADED" then
+    if event == "ADDON_ACTION_BLOCKED" or event == "ADDON_ACTION_FORBIDDEN" then
+        local blockedAddon, blockedFunc = ...
+        if blockedAddon == addonName then
+            ns:PrintError("blocked_" .. tostring(blockedFunc), event .. " -> " .. tostring(blockedFunc))
+        end
+        return
+    elseif event == "ADDON_LOADED" then
         local loadedName = ...
         if loadedName == addonName then
             ns:InitDB()
             ns:FireCallback("DB_READY")
         end
     elseif event == "PLAYER_LOGIN" then
+        if type(_G.LoggingChat) == "function" then
+            pcall(_G.LoggingChat, true)
+        end
+        -- Sadece Parti / Zindan / Raid / Whisper mesajlarinda sohbet logunu diske flush et
+        -- (Genel/Trade spamini tetiklemez, normal oyun akisini hic etkilemez)
+        if not ns._chatFlushFrame and type(_G.LoggingChat) == "function" then
+            local flushFrame = CreateFrame("Frame")
+            local flushEvents = {
+                "CHAT_MSG_PARTY",
+                "CHAT_MSG_PARTY_LEADER",
+                "CHAT_MSG_INSTANCE_CHAT",
+                "CHAT_MSG_INSTANCE_CHAT_LEADER",
+                "CHAT_MSG_RAID",
+                "CHAT_MSG_RAID_LEADER",
+                "CHAT_MSG_WHISPER",
+            }
+            for _, ev in ipairs(flushEvents) do
+                pcall(flushFrame.RegisterEvent, flushFrame, ev)
+            end
+            local flushPending = false
+            local lastFlushAt = 0
+            function ns:FlushChatLogNow()
+                if type(_G.LoggingChat) ~= "function" then return end
+                lastFlushAt = GetTime and GetTime() or 0
+                pcall(_G.LoggingChat, false)
+                C_Timer.After(0.05, function()
+                    pcall(_G.LoggingChat, true)
+                end)
+            end
+            flushFrame:SetScript("OnEvent", function()
+                if flushPending then return end
+                local now = GetTime and GetTime() or 0
+                local wait = math.max(0.2, (lastFlushAt + 1.0) - now)
+                flushPending = true
+                C_Timer.After(wait, function()
+                    flushPending = false
+                    ns:FlushChatLogNow()
+                end)
+            end)
+            ns._chatFlushFrame = flushFrame
+        end
         ns:FireCallback("PLAYER_LOGIN")
         ns:Print("Yuklendi (v" .. ns.version .. "). Ayarlar icin: |cffffff00/frkn|r")
     elseif event == "PLAYER_REGEN_ENABLED" then

@@ -13,12 +13,23 @@ local charQuickBtn = nil
 local slotButtons = {}
 local listRows = {}
 local tradeRows = {}
+local handFilterBtns = {}
+local subFilterBtns = {}
+local statFilterBtns = {}
+local classPrefBtns = {}
 local activeTab = "gear" -- "gear" veya "trade"
+local showClassPrefs = false
 local tradeFilter = "all" -- "all", "vendor", "flip"
 local tradeSort = "profit" -- "profit" veya "pct"
 local selectedSlotID = 5 -- Varsayilan: Gogus (Chest)
 local minLvlFilter = 1
 local maxLvlFilter = 80
+local minQualityFilter = 2 -- 2=Yesil+, 3=Mavi+, 4=Mor+
+local searchQuery = ""
+local selectedStats = {} -- Coklu efsun/stat secimi: { STA = true, STR = true, ... }
+local itemStatCache = {} -- link -> { STA = 12, STR = 10, ... }
+local weaponHandFilter = "ALL" -- "ALL", "1H", "2H", "RANGED", "SHIELD", "HOLDABLE"
+local weaponSubFilter = -1 -- -1 = Tumu, >=0 = weapon subClassID
 local onlyUpgradesFilter = false
 local filterInitialized = false
 
@@ -39,7 +50,7 @@ local SLOT_DEFS = {
     { slotID = 5,  side = "L", row = 5, name = "Gogus",     equipLocs = { INVTYPE_CHEST = true, INVTYPE_ROBE = true }, emptyTex = "Interface\\PaperDoll\\UI-PaperDoll-Slot-Chest" },
     { slotID = 9,  side = "L", row = 6, name = "Bilek",     equipLocs = { INVTYPE_WRIST = true },     emptyTex = "Interface\\PaperDoll\\UI-PaperDoll-Slot-Wrists" },
     { slotID = 10, side = "L", row = 7, name = "Eldiven",   equipLocs = { INVTYPE_HAND = true },      emptyTex = "Interface\\PaperDoll\\UI-PaperDoll-Slot-Hands" },
-    { slotID = 16, side = "L", row = 8, name = "Ana Silah", equipLocs = { INVTYPE_WEAPON = true, INVTYPE_2HWEAPON = true, INVTYPE_WEAPONMAINHAND = true, INVTYPE_RANGED = true, INVTYPE_RANGEDRIGHT = true }, emptyTex = "Interface\\PaperDoll\\UI-PaperDoll-Slot-MainHand" },
+    { slotID = 16, side = "L", row = 8, name = "Ana Silah", isWeaponSlot = true, equipLocs = { INVTYPE_WEAPON = true, INVTYPE_2HWEAPON = true, INVTYPE_WEAPONMAINHAND = true, INVTYPE_RANGED = true, INVTYPE_RANGEDRIGHT = true }, emptyTex = "Interface\\PaperDoll\\UI-PaperDoll-Slot-MainHand" },
 
     -- Sag sutun
     { slotID = 6,  side = "R", row = 1, name = "Kemer",     equipLocs = { INVTYPE_WAIST = true },     emptyTex = "Interface\\PaperDoll\\UI-PaperDoll-Slot-Waist" },
@@ -49,7 +60,7 @@ local SLOT_DEFS = {
     { slotID = 12, side = "R", row = 5, name = "Yuzuk 2",   equipLocs = { INVTYPE_FINGER = true },    emptyTex = "Interface\\PaperDoll\\UI-PaperDoll-Slot-Finger" },
     { slotID = 13, side = "R", row = 6, name = "Trinket 1", equipLocs = { INVTYPE_TRINKET = true },   emptyTex = "Interface\\PaperDoll\\UI-PaperDoll-Slot-Trinket" },
     { slotID = 14, side = "R", row = 7, name = "Trinket 2", equipLocs = { INVTYPE_TRINKET = true },   emptyTex = "Interface\\PaperDoll\\UI-PaperDoll-Slot-Trinket" },
-    { slotID = 17, side = "R", row = 8, name = "Ikincil",   equipLocs = { INVTYPE_WEAPON = true, INVTYPE_WEAPONOFFHAND = true, INVTYPE_SHIELD = true, INVTYPE_HOLDABLE = true }, emptyTex = "Interface\\PaperDoll\\UI-PaperDoll-Slot-SecondaryHand" },
+    { slotID = 17, side = "R", row = 8, name = "Ikincil",   isOffhandSlot = true, equipLocs = { INVTYPE_WEAPON = true, INVTYPE_WEAPONOFFHAND = true, INVTYPE_SHIELD = true, INVTYPE_HOLDABLE = true }, emptyTex = "Interface\\PaperDoll\\UI-PaperDoll-Slot-SecondaryHand" },
 }
 
 local SLOT_BY_ID = {}
@@ -57,22 +68,178 @@ for i = 1, #SLOT_DEFS do
     SLOT_BY_ID[SLOT_DEFS[i].slotID] = SLOT_DEFS[i]
 end
 
+-- Silah alt siniflari (classID=2) -> etiket ve el kategorisi
+local WEAPON_SUBCLASS_INFO = {
+    [0]  = { name = "1H Balta",    short = "1H Balta", hand = "1H",     order = 1 },
+    [4]  = { name = "1H Topuz",    short = "1H Topuz", hand = "1H",     order = 2 },
+    [7]  = { name = "1H Kilic",    short = "1H Kilic", hand = "1H",     order = 3 },
+    [15] = { name = "Hancer",      short = "Hancer",   hand = "1H",     order = 4 },
+    [13] = { name = "Yumruk",      short = "Yumruk",   hand = "1H",     order = 5 },
+    [9]  = { name = "Warglaive",   short = "Glaive",   hand = "1H",     order = 6 },
+    [1]  = { name = "2H Balta",    short = "2H Balta", hand = "2H",     order = 7 },
+    [5]  = { name = "2H Topuz",    short = "2H Topuz", hand = "2H",     order = 8 },
+    [8]  = { name = "2H Kilic",    short = "2H Kilic", hand = "2H",     order = 9 },
+    [6]  = { name = "Sirik",       short = "Sirik",    hand = "2H",     order = 10 },
+    [10] = { name = "Asa (Staff)", short = "Asa",      hand = "2H",     order = 11 },
+    [2]  = { name = "Yay",         short = "Yay",      hand = "RANGED", order = 12 },
+    [3]  = { name = "Tufek",       short = "Tufek",    hand = "RANGED", order = 13 },
+    [18] = { name = "Arbalet",     short = "Arbalet",  hand = "RANGED", order = 14 },
+    [19] = { name = "Degnek",      short = "Degnek",   hand = "RANGED", order = 15 },
+}
+
+local ARMOR_SUBCLASS_NAMES = {
+    [1] = "Cloth",
+    [2] = "Leather",
+    [3] = "Mail",
+    [4] = "Plate",
+    [6] = "Kalkan",
+}
+
+-- Coklu secilebilir Efsun / Stat tanimlari (Blizzard GetItemStats anahtarlari + arama takma adlari)
+local STAT_DEFS = {
+    { key = "STA",   label = "STA",   w = 40, modKeys = { "ITEM_MOD_STAMINA_SHORT" },                                             aliases = { "sta", "stam", "stamina", "dayaniklilik", "can" } },
+    { key = "STR",   label = "STR",   w = 40, modKeys = { "ITEM_MOD_STRENGTH_SHORT" },                                            aliases = { "str", "strength", "guc" } },
+    { key = "AGI",   label = "AGI",   w = 40, modKeys = { "ITEM_MOD_AGILITY_SHORT" },                                             aliases = { "agi", "agility", "cevik", "ceviklik" } },
+    { key = "INT",   label = "INT",   w = 38, modKeys = { "ITEM_MOD_INTELLECT_SHORT" },                                           aliases = { "int", "intellect", "zeka" } },
+    { key = "SPI",   label = "SPI",   w = 38, modKeys = { "ITEM_MOD_SPIRIT_SHORT" },                                              aliases = { "spi", "spirit", "ruh" } },
+    { key = "CRIT",  label = "CRIT",  w = 44, modKeys = { "ITEM_MOD_CRIT_RATING_SHORT", "ITEM_MOD_CRIT_MELEE_RATING_SHORT", "ITEM_MOD_CRIT_RANGED_RATING_SHORT", "ITEM_MOD_CRIT_SPELL_RATING_SHORT" }, aliases = { "crit", "krit", "kritik" } },
+    { key = "HASTE", label = "HASTE", w = 50, modKeys = { "ITEM_MOD_HASTE_RATING_SHORT", "ITEM_MOD_HASTE_MELEE_RATING_SHORT", "ITEM_MOD_HASTE_RANGED_RATING_SHORT", "ITEM_MOD_HASTE_SPELL_RATING_SHORT" }, aliases = { "haste", "hiz" } },
+    { key = "MAST",  label = "MAST",  w = 46, modKeys = { "ITEM_MOD_MASTERY_RATING_SHORT" },                                      aliases = { "mast", "mastery", "ustalik" } },
+    { key = "VERS",  label = "VERS",  w = 46, modKeys = { "ITEM_MOD_VERSATILITY" },                                               aliases = { "vers", "versatility", "cokyon" } },
+}
+
+local STAT_ALIAS_TO_KEY = {}
+for i = 1, #STAT_DEFS do
+    local sd = STAT_DEFS[i]
+    for j = 1, #sd.aliases do
+        STAT_ALIAS_TO_KEY[sd.aliases[j]] = sd.key
+    end
+end
+
+local function GetCachedItemStats(item)
+    if type(item) ~= "table" then return nil end
+    local ref = item.link or (item.id and ("item:" .. tostring(item.id)))
+    if not ns:IsSafeString(ref) then return nil end
+
+    local cached = itemStatCache[ref]
+    if cached ~= nil then
+        return cached
+    end
+
+    local ok, raw = ns:TrySafeC("C_Item", "GetItemStats", ref)
+    if not ok or type(raw) ~= "table" then
+        ok, raw = ns:SafeGlobal("GetItemStats", ref)
+    end
+    if not (ok and type(raw) == "table") then
+        -- Esya henuz cache'e dusmemisse tekrar denenebilmesi icin bos tablo dondur ama cache'leme
+        return {}
+    end
+
+    local parsed = {}
+    local hasAny = false
+    for i = 1, #STAT_DEFS do
+        local sd = STAT_DEFS[i]
+        local total = 0
+        for j = 1, #sd.modKeys do
+            local v = raw[sd.modKeys[j]]
+            if ns:IsSafeNumber(v) and v > 0 then
+                total = total + math.floor(v + 0.5)
+            end
+        end
+        if total > 0 then
+            parsed[sd.key] = total
+            hasAny = true
+        end
+    end
+
+    if hasAny then
+        itemStatCache[ref] = parsed
+    end
+    return parsed
+end
+
+local function HasAnySelectedStat()
+    for _, v in pairs(selectedStats) do
+        if v then return true end
+    end
+    return false
+end
+
+local function ItemMatchesSelectedStats(item)
+    if not HasAnySelectedStat() then return true end
+    local stats = GetCachedItemStats(item)
+    if type(stats) ~= "table" then return false end
+    for statKey, active in pairs(selectedStats) do
+        if active and not (stats[statKey] and stats[statKey] > 0) then
+            return false
+        end
+    end
+    return true
+end
+
+-- Arama kutusundaki her kelimeyi hem esya adinda hem de esyanin efsunlarinda (orn: "sta + str") arar
+local function ItemMatchesSearchQuery(item, qLow)
+    if not qLow or qLow == "" then return true end
+    local nameLow = string.lower(item.name or "")
+    local stats = nil
+
+    for token in qLow:gmatch("[^%s,+;]+") do
+        if token ~= "" then
+            local matched = nameLow:find(token, 1, true) ~= nil
+            if not matched then
+                local statKey = STAT_ALIAS_TO_KEY[token]
+                if statKey then
+                    stats = stats or GetCachedItemStats(item)
+                    if type(stats) == "table" and stats[statKey] and stats[statKey] > 0 then
+                        matched = true
+                    end
+                end
+            end
+            if not matched then
+                return false
+            end
+        end
+    end
+    return true
+end
+
+local function FormatItemStatSummary(item)
+    local stats = GetCachedItemStats(item)
+    if type(stats) ~= "table" then return "" end
+    local parts = {}
+    local anySel = HasAnySelectedStat()
+    -- Once secili efsunlari goster, secili yoksa ilk 2 temel efsunu goster
+    for i = 1, #STAT_DEFS do
+        local k = STAT_DEFS[i].key
+        local v = stats[k]
+        if v and v > 0 then
+            if (not anySel) or selectedStats[k] then
+                table.insert(parts, string.format("+%d %s", v, STAT_DEFS[i].label))
+                if not anySel and #parts >= 2 then break end
+                if anySel and #parts >= 3 then break end
+            end
+        end
+    end
+    if #parts == 0 then return "" end
+    return "  |cff5ce6a0" .. table.concat(parts, " ") .. "|r"
+end
+
 -- Siniflara gore giyilebilir zirh (classID=4: 1=Cloth, 2=Leather, 3=Mail, 4=Plate, 6=Shield)
--- ve silah alt siniflari (classID=2)
+-- ve silah alt siniflari (classID=2) + el/ikincil yetenekleri
 local CLASS_RULES = {
-    WARRIOR     = { armorHigh = { [4] = true, [6] = true }, armorLow = { [3] = true, [4] = true, [6] = true }, weapons = { [0]=true,[1]=true,[4]=true,[5]=true,[6]=true,[7]=true,[8]=true,[10]=true,[13]=true,[15]=true } },
-    PALADIN     = { armorHigh = { [4] = true, [6] = true }, armorLow = { [3] = true, [4] = true, [6] = true }, weapons = { [0]=true,[1]=true,[4]=true,[5]=true,[6]=true,[7]=true,[8]=true } },
-    DEATHKNIGHT = { armorHigh = { [4] = true },             armorLow = { [4] = true },                         weapons = { [0]=true,[1]=true,[4]=true,[5]=true,[6]=true,[7]=true,[8]=true } },
-    HUNTER      = { armorHigh = { [3] = true },             armorLow = { [2] = true, [3] = true },             weapons = { [0]=true,[1]=true,[2]=true,[3]=true,[6]=true,[7]=true,[8]=true,[10]=true,[13]=true,[15]=true,[18]=true } },
-    SHAMAN      = { armorHigh = { [3] = true, [6] = true }, armorLow = { [2] = true, [3] = true, [6] = true }, weapons = { [0]=true,[1]=true,[4]=true,[5]=true,[10]=true,[13]=true,[15]=true } },
-    EVOKER      = { armorHigh = { [3] = true },             armorLow = { [3] = true },                         weapons = { [0]=true,[1]=true,[4]=true,[5]=true,[7]=true,[8]=true,[10]=true,[13]=true,[15]=true } },
-    ROGUE       = { armorHigh = { [2] = true },             armorLow = { [2] = true },                         weapons = { [0]=true,[4]=true,[7]=true,[13]=true,[15]=true } },
-    DRUID       = { armorHigh = { [2] = true },             armorLow = { [2] = true },                         weapons = { [4]=true,[5]=true,[6]=true,[10]=true,[13]=true,[15]=true } },
-    MONK        = { armorHigh = { [2] = true },             armorLow = { [2] = true },                         weapons = { [0]=true,[4]=true,[6]=true,[7]=true,[10]=true,[13]=true } },
-    DEMONHUNTER = { armorHigh = { [2] = true },             armorLow = { [2] = true },                         weapons = { [0]=true,[7]=true,[9]=true,[13]=true } },
-    MAGE        = { armorHigh = { [1] = true },             armorLow = { [1] = true },                         weapons = { [7]=true,[10]=true,[15]=true,[19]=true } },
-    PRIEST      = { armorHigh = { [1] = true },             armorLow = { [1] = true },                         weapons = { [4]=true,[10]=true,[15]=true,[19]=true } },
-    WARLOCK     = { armorHigh = { [1] = true },             armorLow = { [1] = true },                         weapons = { [7]=true,[10]=true,[15]=true,[19]=true } },
+    WARRIOR     = { label = "Warrior",      can1H = true, can2H = true,  canRanged = false, canDualWield = true,  canShield = true,  canHoldable = false, armorHigh = { [4] = true, [6] = true }, armorLow = { [3] = true, [4] = true, [6] = true }, weapons = { [0]=true,[1]=true,[4]=true,[5]=true,[6]=true,[7]=true,[8]=true,[10]=true,[13]=true,[15]=true } },
+    PALADIN     = { label = "Paladin",      can1H = true, can2H = true,  canRanged = false, canDualWield = false, canShield = true,  canHoldable = true,  armorHigh = { [4] = true, [6] = true }, armorLow = { [3] = true, [4] = true, [6] = true }, weapons = { [0]=true,[1]=true,[4]=true,[5]=true,[6]=true,[7]=true,[8]=true } },
+    DEATHKNIGHT = { label = "Death Knight", can1H = true, can2H = true,  canRanged = false, canDualWield = true,  canShield = false, canHoldable = false, armorHigh = { [4] = true },             armorLow = { [4] = true },                         weapons = { [0]=true,[1]=true,[4]=true,[5]=true,[6]=true,[7]=true,[8]=true } },
+    HUNTER      = { label = "Hunter",       can1H = true, can2H = true,  canRanged = true,  canDualWield = true,  canShield = false, canHoldable = false, armorHigh = { [3] = true },             armorLow = { [2] = true, [3] = true },             weapons = { [0]=true,[1]=true,[2]=true,[3]=true,[6]=true,[7]=true,[8]=true,[10]=true,[13]=true,[15]=true,[18]=true } },
+    SHAMAN      = { label = "Shaman",       can1H = true, can2H = true,  canRanged = false, canDualWield = true,  canShield = true,  canHoldable = true,  armorHigh = { [3] = true, [6] = true }, armorLow = { [2] = true, [3] = true, [6] = true }, weapons = { [0]=true,[1]=true,[4]=true,[5]=true,[10]=true,[13]=true,[15]=true } },
+    EVOKER      = { label = "Evoker",       can1H = true, can2H = true,  canRanged = false, canDualWield = false, canShield = false, canHoldable = true,  armorHigh = { [3] = true },             armorLow = { [3] = true },                         weapons = { [0]=true,[1]=true,[4]=true,[5]=true,[7]=true,[8]=true,[10]=true,[13]=true,[15]=true } },
+    ROGUE       = { label = "Rogue",        can1H = true, can2H = false, canRanged = false, canDualWield = true,  canShield = false, canHoldable = false, armorHigh = { [2] = true },             armorLow = { [2] = true },                         weapons = { [0]=true,[4]=true,[7]=true,[13]=true,[15]=true } },
+    DRUID       = { label = "Druid",        can1H = true, can2H = true,  canRanged = false, canDualWield = false, canShield = false, canHoldable = true,  armorHigh = { [2] = true },             armorLow = { [2] = true },                         weapons = { [4]=true,[5]=true,[6]=true,[10]=true,[13]=true,[15]=true } },
+    MONK        = { label = "Monk",         can1H = true, can2H = true,  canRanged = false, canDualWield = true,  canShield = false, canHoldable = true,  armorHigh = { [2] = true },             armorLow = { [2] = true },                         weapons = { [0]=true,[4]=true,[6]=true,[7]=true,[10]=true,[13]=true } },
+    DEMONHUNTER = { label = "Demon Hunter", can1H = true, can2H = false, canRanged = false, canDualWield = true,  canShield = false, canHoldable = false, armorHigh = { [2] = true },             armorLow = { [2] = true },                         weapons = { [0]=true,[7]=true,[9]=true,[13]=true } },
+    MAGE        = { label = "Mage",         can1H = true, can2H = true,  canRanged = true,  canDualWield = false, canShield = false, canHoldable = true,  armorHigh = { [1] = true },             armorLow = { [1] = true },                         weapons = { [7]=true,[10]=true,[15]=true,[19]=true } },
+    PRIEST      = { label = "Priest",       can1H = true, can2H = true,  canRanged = true,  canDualWield = false, canShield = false, canHoldable = true,  armorHigh = { [1] = true },             armorLow = { [1] = true },                         weapons = { [4]=true,[10]=true,[15]=true,[19]=true } },
+    WARLOCK     = { label = "Warlock",      can1H = true, can2H = true,  canRanged = true,  canDualWield = false, canShield = false, canHoldable = true,  armorHigh = { [1] = true },             armorLow = { [1] = true },                         weapons = { [7]=true,[10]=true,[15]=true,[19]=true } },
 }
 
 local UNIVERSAL_ARMOR_LOCS = {
@@ -82,6 +249,102 @@ local UNIVERSAL_ARMOR_LOCS = {
     INVTYPE_TRINKET = true,
     INVTYPE_HOLDABLE = true,
 }
+
+local function GetPlayerClassInfo()
+    local okCls, className, classFile = ns:SafeGlobal("UnitClass", "player")
+    if okCls and ns:IsSafeString(classFile) and CLASS_RULES[classFile] then
+        local c = (_G.RAID_CLASS_COLORS and _G.RAID_CLASS_COLORS[classFile]) or nil
+        return classFile, CLASS_RULES[classFile], (ns:IsSafeString(className) and className) or CLASS_RULES[classFile].label,
+            (c and c.r) or 0.45, (c and c.g) or 0.85, (c and c.b) or 1.0
+    end
+    return "WARRIOR", CLASS_RULES.WARRIOR, "Warrior", 0.78, 0.61, 0.43
+end
+
+-- Her sinif icin SavedVariables'ta saklanan ozel silah/ikincil tercihleri
+local function GetClassPrefs(reset)
+    local classFile, rule = GetPlayerClassInfo()
+    if type(_G.QuestGoToZDB) ~= "table" then
+        return {
+            allow1H = rule.can1H,
+            allow2H = rule.can2H,
+            allowRanged = rule.canRanged,
+            allowOffhand1H = rule.canDualWield,
+            allowShield = rule.canShield,
+            allowHoldable = rule.canHoldable,
+            disabledWeapons = {},
+        }
+    end
+    _G.QuestGoToZDB.classGearPrefs = _G.QuestGoToZDB.classGearPrefs or {}
+    local p = _G.QuestGoToZDB.classGearPrefs[classFile]
+    if reset or type(p) ~= "table" then
+        p = {
+            allow1H = rule.can1H,
+            allow2H = rule.can2H,
+            allowRanged = rule.canRanged,
+            allowOffhand1H = rule.canDualWield,
+            allowShield = rule.canShield,
+            allowHoldable = rule.canHoldable,
+            disabledWeapons = {},
+        }
+        _G.QuestGoToZDB.classGearPrefs[classFile] = p
+    end
+    if type(p.disabledWeapons) ~= "table" then p.disabledWeapons = {} end
+    if p.allow1H == nil then p.allow1H = rule.can1H end
+    if p.allow2H == nil then p.allow2H = rule.can2H end
+    if p.allowRanged == nil then p.allowRanged = rule.canRanged end
+    if p.allowOffhand1H == nil then p.allowOffhand1H = rule.canDualWield end
+    if p.allowShield == nil then p.allowShield = rule.canShield end
+    if p.allowHoldable == nil then p.allowHoldable = rule.canHoldable end
+    return p
+end
+
+local function GetSortedClassWeapons(rule)
+    local list = {}
+    if not rule or type(rule.weapons) ~= "table" then return list end
+    for subID, allowed in pairs(rule.weapons) do
+        if allowed and WEAPON_SUBCLASS_INFO[subID] then
+            table.insert(list, { id = subID, info = WEAPON_SUBCLASS_INFO[subID] })
+        end
+    end
+    table.sort(list, function(a, b)
+        return (a.info.order or 99) < (b.info.order or 99)
+    end)
+    return list
+end
+
+local function GetItemHandCategory(item)
+    if type(item) ~= "table" then return nil end
+    local loc = item.equipLoc
+    if loc == "INVTYPE_2HWEAPON" then return "2H" end
+    if loc == "INVTYPE_WEAPON" or loc == "INVTYPE_WEAPONMAINHAND" or loc == "INVTYPE_WEAPONOFFHAND" then return "1H" end
+    if loc == "INVTYPE_RANGED" or loc == "INVTYPE_RANGEDRIGHT" then return "RANGED" end
+    if loc == "INVTYPE_SHIELD" then return "SHIELD" end
+    if loc == "INVTYPE_HOLDABLE" then return "HOLDABLE" end
+    local wInfo = (item.classID == 2) and WEAPON_SUBCLASS_INFO[item.subClassID] or nil
+    return wInfo and wInfo.hand or nil
+end
+
+local function GetItemTypeBadge(item)
+    if type(item) ~= "table" then return "" end
+    if item.classID == 2 then
+        local wInfo = WEAPON_SUBCLASS_INFO[item.subClassID]
+        if wInfo then return wInfo.short end
+        local h = GetItemHandCategory(item)
+        if h == "2H" then return "2H Silah" end
+        if h == "1H" then return "1H Silah" end
+        if h == "RANGED" then return "Menzilli" end
+        return "Silah"
+    elseif item.classID == 4 then
+        if item.equipLoc == "INVTYPE_SHIELD" then return "Kalkan" end
+        if item.equipLoc == "INVTYPE_HOLDABLE" then return "Off-Hand" end
+        if item.equipLoc == "INVTYPE_CLOAK" then return "Pelerin" end
+        if item.equipLoc == "INVTYPE_NECK" then return "Boyun" end
+        if item.equipLoc == "INVTYPE_FINGER" then return "Yuzuk" end
+        if item.equipLoc == "INVTYPE_TRINKET" then return "Trinket" end
+        return ARMOR_SUBCLASS_NAMES[item.subClassID] or "Zirh"
+    end
+    return ""
+end
 
 local function StyleFont(fs, size, r, g, b)
     fs:SetFont(FONT_MAIN, size or 12, "")
@@ -175,28 +438,51 @@ local function GetEquippedSlotInfo(slotID)
     return nil
 end
 
-local function IsItemUsableForPlayer(item)
+local function IsItemUsableForPlayer(item, slotID)
     if type(item) ~= "table" then return false end
-    local okCls, _, classFile = ns:SafeGlobal("UnitClass", "player")
+    local _, rule = GetPlayerClassInfo()
     local okLvl, pLvl = ns:SafeGlobal("UnitLevel", "player")
     local level = (okLvl and ns:IsSafeNumber(pLvl)) and pLvl or 60
-    local rule = (okCls and ns:IsSafeString(classFile)) and CLASS_RULES[classFile] or nil
     if not rule then return true end
+    local prefs = GetClassPrefs(false)
 
     if item.classID == 4 then
+        if item.equipLoc == "INVTYPE_SHIELD" then
+            return rule.canShield and prefs.allowShield == true
+        end
+        if item.equipLoc == "INVTYPE_HOLDABLE" then
+            return prefs.allowHoldable == true
+        end
         if UNIVERSAL_ARMOR_LOCS[item.equipLoc] then
             return true
         end
         local allowed = (level < 40) and rule.armorLow or rule.armorHigh
         return allowed[item.subClassID] == true
     elseif item.classID == 2 then
-        return rule.weapons[item.subClassID] == true
+        if rule.weapons[item.subClassID] ~= true then
+            return false
+        end
+        if prefs.disabledWeapons and prefs.disabledWeapons[item.subClassID] then
+            return false
+        end
+        local hand = GetItemHandCategory(item)
+        if slotID == 17 then
+            return rule.canDualWield and prefs.allowOffhand1H == true and hand == "1H"
+        end
+        if hand == "2H" then
+            return rule.can2H and prefs.allow2H == true
+        elseif hand == "RANGED" then
+            return rule.canRanged and prefs.allowRanged == true
+        elseif hand == "1H" then
+            return rule.can1H and prefs.allow1H == true
+        end
+        return true
     end
     return false
 end
 
 -- Belirli bir slot icin AH'deki uygun yukseltmeleri (veya tum uygun esyalari) getir
-local function GetUpgradesForSlot(slotID, onlyHigherIlvl)
+local function GetUpgradesForSlot(slotID, onlyHigherIlvl, applyInteractiveFilters)
     local store = GetAHStore(false)
     if not store or type(store.items) ~= "table" then
         return {}
@@ -207,12 +493,40 @@ local function GetUpgradesForSlot(slotID, onlyHigherIlvl)
     local eq = GetEquippedSlotInfo(slotID)
     local curIlvl = (eq and eq.ilvl) or 0
     local results = {}
+    local qLow = (applyInteractiveFilters and searchQuery and searchQuery ~= "") and string.lower(searchQuery) or nil
 
     for _, item in pairs(store.items) do
         if type(item) == "table" and def.equipLocs[item.equipLoc] then
             local req = item.reqLvl or 0
-            if req >= minLvlFilter and req <= maxLvlFilter and IsItemUsableForPlayer(item) then
-                if (not onlyHigherIlvl) or ((item.ilvl or 0) > curIlvl) then
+            local qual = item.quality or 2
+            if req >= minLvlFilter and req <= maxLvlFilter
+                and qual >= minQualityFilter
+                and IsItemUsableForPlayer(item, slotID) then
+
+                local passInteractive = true
+                if applyInteractiveFilters then
+                    if qLow and not ItemMatchesSearchQuery(item, qLow) then
+                        passInteractive = false
+                    end
+                    if passInteractive and not ItemMatchesSelectedStats(item) then
+                        passInteractive = false
+                    end
+                    if passInteractive and (slotID == 16 or slotID == 17) then
+                        if weaponHandFilter ~= "ALL" then
+                            local hand = GetItemHandCategory(item)
+                            if hand ~= weaponHandFilter then
+                                passInteractive = false
+                            end
+                        end
+                        if passInteractive and weaponSubFilter >= 0 then
+                            if item.classID ~= 2 or item.subClassID ~= weaponSubFilter then
+                                passInteractive = false
+                            end
+                        end
+                    end
+                end
+
+                if passInteractive and ((not onlyHigherIlvl) or ((item.ilvl or 0) > curIlvl)) then
                     table.insert(results, item)
                 end
             end
@@ -646,6 +960,23 @@ function GearAdvisor:StartAHScan()
     end
 end
 
+local function SetChipVisual(btn, active, r, g, b)
+    r = r or 0.35
+    g = g or 0.82
+    b = b or 1.0
+    btn._active = active and true or false
+    btn._ar, btn._ag, btn._ab = r, g, b
+    if active then
+        btn:SetBackdropColor(r * 0.24, g * 0.24, b * 0.24, 0.92)
+        btn:SetBackdropBorderColor(r, g, b, 0.90)
+        btn.label:SetTextColor(math.min(1, r + 0.22), math.min(1, g + 0.22), math.min(1, b + 0.22))
+    else
+        btn:SetBackdropColor(0.08, 0.11, 0.17, 0.82)
+        btn:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.14)
+        btn.label:SetTextColor(0.72, 0.78, 0.88)
+    end
+end
+
 local function CreateActionBtn(parent, w, h, label, onClick)
     local btn = CreateFrame("Button", nil, parent, "BackdropTemplate")
     btn:SetSize(w, h)
@@ -655,35 +986,92 @@ local function CreateActionBtn(parent, w, h, label, onClick)
         edgeSize = 1,
         insets = { left = 1, right = 1, top = 1, bottom = 1 },
     })
-    btn:SetBackdropColor(0.10, 0.15, 0.24, 0.88)
-    btn:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.24)
+    btn:SetBackdropColor(0.09, 0.13, 0.21, 0.90)
+    btn:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.18)
 
     local fs = btn:CreateFontString(nil, "OVERLAY")
-    StyleFont(fs, 11, 0.95, 0.97, 1.0)
+    StyleFont(fs, 11, 0.92, 0.95, 1.0)
     fs:SetPoint("CENTER", btn, "CENTER", 0, 0)
     fs:SetText(label)
     btn.label = fs
 
     btn:SetScript("OnEnter", function(selfBtn)
-        selfBtn:SetBackdropColor(0.18, 0.28, 0.42, 0.96)
-        selfBtn:SetBackdropBorderColor(0.45, 0.85, 1.0, 0.78)
+        if selfBtn._active then
+            selfBtn:SetBackdropColor((selfBtn._ar or 0.35) * 0.34, (selfBtn._ag or 0.82) * 0.34, (selfBtn._ab or 1.0) * 0.34, 0.98)
+            selfBtn:SetBackdropBorderColor(selfBtn._ar or 0.35, selfBtn._ag or 0.82, selfBtn._ab or 1.0, 1.0)
+        else
+            selfBtn:SetBackdropColor(0.15, 0.22, 0.34, 0.96)
+            selfBtn:SetBackdropBorderColor(0.45, 0.82, 1.0, 0.72)
+        end
     end)
     btn:SetScript("OnLeave", function(selfBtn)
-        selfBtn:SetBackdropColor(0.10, 0.15, 0.24, 0.88)
-        selfBtn:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.24)
+        if selfBtn._active ~= nil then
+            SetChipVisual(selfBtn, selfBtn._active, selfBtn._ar, selfBtn._ag, selfBtn._ab)
+        else
+            selfBtn:SetBackdropColor(0.09, 0.13, 0.21, 0.90)
+            selfBtn:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.18)
+        end
     end)
     btn:SetScript("OnClick", onClick)
     return btn
 end
 
+local function CreateCleanInput(parent, w, h, numeric, maxChars, placeholder)
+    local boxBg = CreateFrame("Frame", nil, parent, "BackdropTemplate")
+    boxBg:SetSize(w, h)
+    boxBg:SetBackdrop({
+        bgFile = WHITE_TEX,
+        edgeFile = WHITE_TEX,
+        edgeSize = 1,
+        insets = { left = 1, right = 1, top = 1, bottom = 1 },
+    })
+    boxBg:SetBackdropColor(0.04, 0.06, 0.10, 0.95)
+    boxBg:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.18)
+
+    local eb = CreateFrame("EditBox", nil, boxBg)
+    eb:SetPoint("TOPLEFT", boxBg, "TOPLEFT", 5, -1)
+    eb:SetPoint("BOTTOMRIGHT", boxBg, "BOTTOMRIGHT", -5, 1)
+    eb:SetFont(FONT_MAIN, 11, "")
+    eb:SetTextColor(0.95, 0.97, 1.0)
+    eb:SetAutoFocus(false)
+    if numeric then eb:SetNumeric(true) end
+    if maxChars then eb:SetMaxLetters(maxChars) end
+
+    if placeholder then
+        local ph = eb:CreateFontString(nil, "OVERLAY")
+        StyleFont(ph, 10, 0.48, 0.54, 0.64)
+        ph:SetPoint("LEFT", eb, "LEFT", 1, 0)
+        ph:SetText(placeholder)
+        eb.placeholder = ph
+        eb:SetScript("OnTextChanged", function(selfE)
+            if selfE.placeholder then
+                selfE.placeholder:SetShown((selfE:GetText() or "") == "")
+            end
+        end)
+    end
+
+    eb:SetScript("OnEditFocusGained", function()
+        boxBg:SetBackdropBorderColor(0.42, 0.82, 1.0, 0.85)
+    end)
+    eb:SetScript("OnEditFocusLost", function()
+        boxBg:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.18)
+    end)
+    eb:SetScript("OnEscapePressed", function(selfE) selfE:ClearFocus() end)
+
+    eb.bg = boxBg
+    return eb, boxBg
+end
+
 -- =================================================================
--- ANA PENCERE: Sol (3D Karakter + 16 Slot + Oklar) | Sag (AH Listesi)
+-- ANA PENCERE: Modern Dark-Slate UI + Sinifa Ozel Silah Filtreleri
 -- =================================================================
 local function EnsureMainFrame()
     if mainFrame then return mainFrame end
 
+    local _, classRule, className, cr, cg, cb = GetPlayerClassInfo()
+
     local f = CreateFrame("Frame", "QuestGoToZGearAdvisorFrame", UIParent, "BackdropTemplate")
-    f:SetSize(690, 500)
+    f:SetSize(784, 556)
     f:SetPoint("CENTER")
     f:SetFrameStrata("HIGH")
     f:SetClampedToScreen(true)
@@ -701,71 +1089,87 @@ local function EnsureMainFrame()
         edgeSize = 1,
         insets = { left = 1, right = 1, top = 1, bottom = 1 },
     })
-    f:SetBackdropColor(0.03, 0.05, 0.09, 0.92)
-    f:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.24)
+    f:SetBackdropColor(0.035, 0.05, 0.085, 0.96)
+    f:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.16)
 
-    -- Ust Baslik + 2 Sekme (Ekipman Yukseltme | AH Ticaret)
+    -- Ust sinif rengi vurgu seridi
+    local accentBar = f:CreateTexture(nil, "OVERLAY")
+    accentBar:SetHeight(2)
+    accentBar:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -1)
+    accentBar:SetPoint("TOPRIGHT", f, "TOPRIGHT", -1, -1)
+    accentBar:SetColorTexture(cr, cg, cb, 0.95)
+    f.accentBar = accentBar
+
+    -- Ust Baslik Seridi
+    local headerBg = f:CreateTexture(nil, "ARTWORK")
+    headerBg:SetHeight(34)
+    headerBg:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -3)
+    headerBg:SetPoint("TOPRIGHT", f, "TOPRIGHT", -1, -3)
+    headerBg:SetColorTexture(0.055, 0.08, 0.135, 0.92)
+
     local title = f:CreateFontString(nil, "OVERLAY")
-    StyleFont(title, 14, 1.0, 0.86, 0.35)
-    title:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -10)
+    StyleFont(title, 14, 1.0, 0.88, 0.38)
+    title:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -12)
     title:SetText("QuestGoToZ AH")
 
-    local tabGearBtn = CreateActionBtn(f, 132, 20, "Ekipman Yukseltme", function()
+    local tabGearBtn = CreateActionBtn(f, 142, 22, "Ekipman Yukseltme", function()
         activeTab = "gear"
         GearAdvisor:RefreshAll()
     end)
-    tabGearBtn:SetPoint("LEFT", title, "RIGHT", 14, 0)
+    tabGearBtn:SetPoint("LEFT", title, "RIGHT", 16, 0)
     f.tabGearBtn = tabGearBtn
 
-    local tabTradeBtn = CreateActionBtn(f, 124, 20, "AH Ticaret (Kar)", function()
+    local tabTradeBtn = CreateActionBtn(f, 130, 22, "AH Ticaret (Kar)", function()
         activeTab = "trade"
+        showClassPrefs = false
         GearAdvisor:RefreshAll()
     end)
     tabTradeBtn:SetPoint("LEFT", tabGearBtn, "RIGHT", 6, 0)
     f.tabTradeBtn = tabTradeBtn
 
-    local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
-    closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -3, -3)
+    -- Sinifa Ozel Ayar Butonu (ustte hizli erisim)
+    local classPrefBtn = CreateActionBtn(f, 128, 22, (classRule.label or className) .. " Ayari", function()
+        activeTab = "gear"
+        showClassPrefs = not showClassPrefs
+        GearAdvisor:RefreshAll()
+    end)
+    classPrefBtn:SetPoint("LEFT", tabTradeBtn, "RIGHT", 10, 0)
+    f.classPrefBtn = classPrefBtn
 
-    -- Ust Kontrol Cubugu (Level Araligi + Siralama + AH Tara)
+    local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+    closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -3, -4)
+
+    -- Ust Kontrol Cubugu (Level Araligi + Siralama + Kalite + +iLvl + AH Tara)
     local bar = CreateFrame("Frame", nil, f, "BackdropTemplate")
     f.gearBar = bar
-    bar:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -34)
-    bar:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -34)
-    bar:SetHeight(32)
+    bar:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -43)
+    bar:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -43)
+    bar:SetHeight(34)
     bar:SetBackdrop({
         bgFile = WHITE_TEX,
         edgeFile = WHITE_TEX,
         edgeSize = 1,
         insets = { left = 1, right = 1, top = 1, bottom = 1 },
     })
-    bar:SetBackdropColor(0.06, 0.09, 0.15, 0.80)
-    bar:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.14)
+    bar:SetBackdropColor(0.06, 0.09, 0.145, 0.88)
+    bar:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.11)
 
     local lblLv = bar:CreateFontString(nil, "OVERLAY")
-    StyleFont(lblLv, 11, 0.85, 0.90, 0.96)
+    StyleFont(lblLv, 11, 0.78, 0.84, 0.92)
     lblLv:SetPoint("LEFT", bar, "LEFT", 10, 0)
-    lblLv:SetText("Level Araligi:")
+    lblLv:SetText("Lv:")
 
-    local minBox = CreateFrame("EditBox", nil, bar, "InputBoxTemplate")
-    minBox:SetSize(38, 18)
-    minBox:SetPoint("LEFT", lblLv, "RIGHT", 8, 0)
-    minBox:SetAutoFocus(false)
-    minBox:SetNumeric(true)
-    minBox:SetMaxLetters(3)
+    local minBox, minBg = CreateCleanInput(bar, 34, 20, true, 3)
+    minBg:SetPoint("LEFT", lblLv, "RIGHT", 5, 0)
     f.minBox = minBox
 
     local dash = bar:CreateFontString(nil, "OVERLAY")
-    StyleFont(dash, 12, 0.80, 0.85, 0.92)
-    dash:SetPoint("LEFT", minBox, "RIGHT", 5, 0)
+    StyleFont(dash, 11, 0.65, 0.72, 0.82)
+    dash:SetPoint("LEFT", minBg, "RIGHT", 4, 0)
     dash:SetText("-")
 
-    local maxBox = CreateFrame("EditBox", nil, bar, "InputBoxTemplate")
-    maxBox:SetSize(38, 18)
-    maxBox:SetPoint("LEFT", dash, "RIGHT", 7, 0)
-    maxBox:SetAutoFocus(false)
-    maxBox:SetNumeric(true)
-    maxBox:SetMaxLetters(3)
+    local maxBox, maxBg = CreateCleanInput(bar, 34, 20, true, 3)
+    maxBg:SetPoint("LEFT", dash, "RIGHT", 4, 0)
     f.maxBox = maxBox
 
     local function ApplyLevelInputs()
@@ -780,10 +1184,10 @@ local function EnsureMainFrame()
     end
     minBox:SetScript("OnEnterPressed", function(s) s:ClearFocus(); ApplyLevelInputs() end)
     maxBox:SetScript("OnEnterPressed", function(s) s:ClearFocus(); ApplyLevelInputs() end)
-    minBox:SetScript("OnEditFocusLost", ApplyLevelInputs)
-    maxBox:SetScript("OnEditFocusLost", ApplyLevelInputs)
+    minBox:HookScript("OnEditFocusLost", ApplyLevelInputs)
+    maxBox:HookScript("OnEditFocusLost", ApplyLevelInputs)
 
-    local myLvBtn = CreateActionBtn(bar, 68, 20, "Benim Lv", function()
+    local myLvBtn = CreateActionBtn(bar, 64, 20, "Benim Lv", function()
         local okL, pLvl = ns:SafeGlobal("UnitLevel", "player")
         local lv = (okL and ns:IsSafeNumber(pLvl) and pLvl > 0) and pLvl or 60
         minLvlFilter = math.max(1, lv - 10)
@@ -792,9 +1196,9 @@ local function EnsureMainFrame()
         maxBox:SetText(tostring(maxLvlFilter))
         GearAdvisor:RefreshAll()
     end)
-    myLvBtn:SetPoint("LEFT", maxBox, "RIGHT", 8, 0)
+    myLvBtn:SetPoint("LEFT", maxBg, "RIGHT", 6, 0)
 
-    local sortBtn = CreateActionBtn(bar, 94, 20, "Fiyat (Ucuz)", function()
+    local sortBtn = CreateActionBtn(bar, 92, 20, "Fiyat (Ucuz)", function()
         if not ns.db then return end
         local cur = ns.db.gearSortMode or "price_asc"
         if cur == "price" or cur == "price_asc" then
@@ -809,45 +1213,79 @@ local function EnsureMainFrame()
     sortBtn:SetPoint("LEFT", myLvBtn, "RIGHT", 6, 0)
     f.sortBtn = sortBtn
 
-    local upgFilterBtn = CreateActionBtn(bar, 102, 20, "Yukselt: Tumu", function()
+    local upgFilterBtn = CreateActionBtn(bar, 92, 20, "Yukselt: Tumu", function()
         onlyUpgradesFilter = not onlyUpgradesFilter
         GearAdvisor:RefreshAll()
     end)
     upgFilterBtn:SetPoint("LEFT", sortBtn, "RIGHT", 6, 0)
     f.upgFilterBtn = upgFilterBtn
 
-    local scanBtn = CreateActionBtn(bar, 72, 20, "AH Tara", function()
+    local qualBtn = CreateActionBtn(bar, 76, 20, "Kalite: Yesil+", function()
+        if minQualityFilter == 2 then
+            minQualityFilter = 3
+        elseif minQualityFilter == 3 then
+            minQualityFilter = 4
+        else
+            minQualityFilter = 2
+        end
+        GearAdvisor:RefreshAll()
+    end)
+    qualBtn:SetPoint("LEFT", upgFilterBtn, "RIGHT", 6, 0)
+    f.qualBtn = qualBtn
+
+    local scanBtn = CreateActionBtn(bar, 74, 22, "AH Tara", function()
         GearAdvisor:StartAHScan()
     end)
     scanBtn:SetPoint("RIGHT", bar, "RIGHT", -8, 0)
+    SetChipVisual(scanBtn, true, 0.25, 0.85, 0.50)
     f.scanBtn = scanBtn
 
     local scanStatus = bar:CreateFontString(nil, "OVERLAY")
-    StyleFont(scanStatus, 10, 0.72, 0.80, 0.90)
+    StyleFont(scanStatus, 10, 0.68, 0.76, 0.86)
     scanStatus:SetPoint("RIGHT", scanBtn, "LEFT", -8, 0)
     scanStatus:SetJustifyH("RIGHT")
     scanStatus:SetText("Henuz taranmadi")
     f.scanStatusText = scanStatus
 
-    -- SOL PANEL: 3D Karakter + 16 Slot
+    -- SOL PANEL: Karakter Ozeti + 3D Model + 16 Slot
     local leftPanel = CreateFrame("Frame", nil, f, "BackdropTemplate")
     f.leftPanel = leftPanel
     leftPanel:SetPoint("TOPLEFT", bar, "BOTTOMLEFT", 0, -8)
     leftPanel:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 12, 12)
-    leftPanel:SetWidth(308)
+    leftPanel:SetWidth(322)
     leftPanel:SetBackdrop({
         bgFile = WHITE_TEX,
         edgeFile = WHITE_TEX,
         edgeSize = 1,
         insets = { left = 1, right = 1, top = 1, bottom = 1 },
     })
-    leftPanel:SetBackdropColor(0.05, 0.08, 0.13, 0.75)
-    leftPanel:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.12)
+    leftPanel:SetBackdropColor(0.05, 0.075, 0.125, 0.86)
+    leftPanel:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.10)
+
+    -- Karakter Ozet Cubugu (Isim, Ort. iLvl, Yukseltme Sayisi)
+    local charBar = CreateFrame("Frame", nil, leftPanel, "BackdropTemplate")
+    charBar:SetPoint("TOPLEFT", leftPanel, "TOPLEFT", 1, -1)
+    charBar:SetPoint("TOPRIGHT", leftPanel, "TOPRIGHT", -1, -1)
+    charBar:SetHeight(28)
+    charBar:SetBackdrop({ bgFile = WHITE_TEX })
+    charBar:SetBackdropColor(0.075, 0.105, 0.165, 0.85)
+
+    local charSummaryTxt = charBar:CreateFontString(nil, "OVERLAY")
+    StyleFont(charSummaryTxt, 11, cr, cg, cb)
+    charSummaryTxt:SetPoint("LEFT", charBar, "LEFT", 10, 0)
+    charSummaryTxt:SetJustifyH("LEFT")
+    f.charSummaryTxt = charSummaryTxt
+
+    local upgradeSummaryTxt = charBar:CreateFontString(nil, "OVERLAY")
+    StyleFont(upgradeSummaryTxt, 10, 0.35, 1.0, 0.52)
+    upgradeSummaryTxt:SetPoint("RIGHT", charBar, "RIGHT", -10, 0)
+    upgradeSummaryTxt:SetJustifyH("RIGHT")
+    f.upgradeSummaryTxt = upgradeSummaryTxt
 
     -- 3D Canli Karakter Modeli (TryOn destekli)
     local model = CreateFrame("DressUpModel", nil, leftPanel)
-    model:SetPoint("TOPLEFT", leftPanel, "TOPLEFT", 68, -14)
-    model:SetPoint("BOTTOMRIGHT", leftPanel, "BOTTOMRIGHT", -68, 34)
+    model:SetPoint("TOPLEFT", leftPanel, "TOPLEFT", 72, -36)
+    model:SetPoint("BOTTOMRIGHT", leftPanel, "BOTTOMRIGHT", -72, 34)
     model:EnableMouse(true)
     local rotDragging = false
     local rotLastX = 0
@@ -869,7 +1307,7 @@ local function EnsureMainFrame()
     end)
     f.model = model
 
-    local resetModelBtn = CreateActionBtn(leftPanel, 100, 20, "Modeli Sifirla", function()
+    local resetModelBtn = CreateActionBtn(leftPanel, 104, 20, "Modeli Sifirla", function()
         if f.model and type(f.model.SetUnit) == "function" then
             pcall(f.model.SetUnit, f.model, "player")
             if type(f.model.Dress) == "function" then pcall(f.model.Dress, f.model) end
@@ -877,13 +1315,13 @@ local function EnsureMainFrame()
     end)
     resetModelBtn:SetPoint("BOTTOM", leftPanel, "BOTTOM", 0, 8)
 
-    -- 16 Ekipman Slotu + Yanindaki Yesil Yukseltme Oku
+    -- 16 Ekipman Slotu + Yanindaki Modern Yukseltme Oku
     for i = 1, #SLOT_DEFS do
         local def = SLOT_DEFS[i]
-        local yOff = -10 - (def.row - 1) * 49
+        local yOff = -36 - (def.row - 1) * 51
 
         local sBtn = CreateFrame("Button", nil, leftPanel, "BackdropTemplate")
-        sBtn:SetSize(40, 40)
+        sBtn:SetSize(42, 42)
         if def.side == "L" then
             sBtn:SetPoint("TOPLEFT", leftPanel, "TOPLEFT", 10, yOff)
         else
@@ -895,8 +1333,8 @@ local function EnsureMainFrame()
             edgeSize = 1,
             insets = { left = 1, right = 1, top = 1, bottom = 1 },
         })
-        sBtn:SetBackdropColor(0.08, 0.11, 0.16, 0.90)
-        sBtn:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.25)
+        sBtn:SetBackdropColor(0.06, 0.09, 0.14, 0.94)
+        sBtn:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.22)
 
         local icon = sBtn:CreateTexture(nil, "ARTWORK")
         icon:SetPoint("TOPLEFT", 2, -2)
@@ -905,26 +1343,33 @@ local function EnsureMainFrame()
         icon:SetTexture(def.emptyTex)
         sBtn.icon = icon
 
+        -- iLvl pill arka plani
+        local ilvlBg = sBtn:CreateTexture(nil, "OVERLAY")
+        ilvlBg:SetPoint("BOTTOMRIGHT", sBtn, "BOTTOMRIGHT", -2, 2)
+        ilvlBg:SetSize(24, 12)
+        ilvlBg:SetColorTexture(0.02, 0.03, 0.06, 0.82)
+        sBtn.ilvlBg = ilvlBg
+
         local ilvlTxt = sBtn:CreateFontString(nil, "OVERLAY")
         StyleFont(ilvlTxt, 10, 1.0, 0.92, 0.55)
-        ilvlTxt:SetPoint("BOTTOMRIGHT", sBtn, "BOTTOMRIGHT", -2, 2)
+        ilvlTxt:SetPoint("CENTER", ilvlBg, "CENTER", 0, 0)
         sBtn.ilvlTxt = ilvlTxt
 
         -- Secili slot altin cercevesi
         local sel = CreateFrame("Frame", nil, sBtn, "BackdropTemplate")
         sel:SetAllPoints(sBtn)
         sel:SetBackdrop({ edgeFile = WHITE_TEX, edgeSize = 2 })
-        sel:SetBackdropBorderColor(1.0, 0.85, 0.20, 1.0)
+        sel:SetBackdropBorderColor(1.0, 0.84, 0.20, 1.0)
         sel:Hide()
         sBtn.selBorder = sel
 
         -- Slotun yanindaki tiklanabilir YESIL YUKSELTME OKU
         local arrowBtn = CreateFrame("Button", nil, leftPanel, "BackdropTemplate")
-        arrowBtn:SetSize(18, 22)
+        arrowBtn:SetSize(20, 22)
         if def.side == "L" then
-            arrowBtn:SetPoint("LEFT", sBtn, "RIGHT", 2, 0)
+            arrowBtn:SetPoint("LEFT", sBtn, "RIGHT", 3, 0)
         else
-            arrowBtn:SetPoint("RIGHT", sBtn, "LEFT", -2, 0)
+            arrowBtn:SetPoint("RIGHT", sBtn, "LEFT", -3, 0)
         end
         arrowBtn:SetBackdrop({
             bgFile = WHITE_TEX,
@@ -932,10 +1377,10 @@ local function EnsureMainFrame()
             edgeSize = 1,
             insets = { left = 1, right = 1, top = 1, bottom = 1 },
         })
-        arrowBtn:SetBackdropColor(0.08, 0.36, 0.18, 0.88)
-        arrowBtn:SetBackdropBorderColor(0.25, 1.0, 0.45, 0.90)
+        arrowBtn:SetBackdropColor(0.06, 0.34, 0.17, 0.90)
+        arrowBtn:SetBackdropBorderColor(0.25, 1.0, 0.45, 0.92)
         local aTxt = arrowBtn:CreateFontString(nil, "OVERLAY")
-        StyleFont(aTxt, 12, 0.35, 1.0, 0.48)
+        StyleFont(aTxt, 11, 0.35, 1.0, 0.52)
         aTxt:SetPoint("CENTER", 0, 0)
         aTxt:SetText(def.side == "L" and ">" or "<")
         arrowBtn.txt = aTxt
@@ -944,6 +1389,9 @@ local function EnsureMainFrame()
 
         local function OnSelectSlot()
             selectedSlotID = def.slotID
+            weaponHandFilter = "ALL"
+            weaponSubFilter = -1
+            showClassPrefs = false
             GearAdvisor:RefreshAll()
         end
         sBtn:SetScript("OnClick", OnSelectSlot)
@@ -977,7 +1425,7 @@ local function EnsureMainFrame()
         slotButtons[def.slotID] = sBtn
     end
 
-    -- SAG PANEL: Secili Slotun AH Yukseltme Listesi
+    -- SAG PANEL: Secili Slotun AH Yukseltme Listesi + Dinamik Silah Siniflandirma Cubugu
     local rightPanel = CreateFrame("Frame", nil, f, "BackdropTemplate")
     f.rightPanel = rightPanel
     rightPanel:SetPoint("TOPLEFT", leftPanel, "TOPRIGHT", 8, 0)
@@ -988,34 +1436,121 @@ local function EnsureMainFrame()
         edgeSize = 1,
         insets = { left = 1, right = 1, top = 1, bottom = 1 },
     })
-    rightPanel:SetBackdropColor(0.05, 0.08, 0.13, 0.75)
-    rightPanel:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.12)
+    rightPanel:SetBackdropColor(0.05, 0.075, 0.125, 0.86)
+    rightPanel:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.10)
 
     local listHdr = rightPanel:CreateFontString(nil, "OVERLAY")
-    StyleFont(listHdr, 12, 1.0, 0.86, 0.35)
+    StyleFont(listHdr, 12, 1.0, 0.88, 0.38)
     listHdr:SetPoint("TOPLEFT", rightPanel, "TOPLEFT", 10, -8)
     listHdr:SetPoint("TOPRIGHT", rightPanel, "TOPRIGHT", -10, -8)
     listHdr:SetJustifyH("LEFT")
     f.listHdr = listHdr
 
-    local hdrSep = rightPanel:CreateTexture(nil, "ARTWORK")
-    hdrSep:SetHeight(1)
-    hdrSep:SetPoint("TOPLEFT", rightPanel, "TOPLEFT", 8, -26)
-    hdrSep:SetPoint("TOPRIGHT", rightPanel, "TOPRIGHT", -8, -26)
-    hdrSep:SetColorTexture(1.0, 1.0, 1.0, 0.12)
+    -- Arama + Maks Altin Satiri
+    local searchRow = CreateFrame("Frame", nil, rightPanel)
+    searchRow:SetPoint("TOPLEFT", rightPanel, "TOPLEFT", 8, -26)
+    searchRow:SetPoint("TOPRIGHT", rightPanel, "TOPRIGHT", -8, -26)
+    searchRow:SetHeight(24)
+    f.searchRow = searchRow
+
+    local searchBox, searchBg = CreateCleanInput(searchRow, 236, 20, false, 48, "Esya adi veya efsun (orn: sta str)...")
+    searchBg:SetPoint("LEFT", searchRow, "LEFT", 0, 0)
+    searchBox:HookScript("OnTextChanged", function(selfE)
+        local txt = selfE:GetText() or ""
+        if txt ~= searchQuery then
+            searchQuery = txt
+            GearAdvisor:RefreshAll()
+        end
+    end)
+    f.searchBox = searchBox
+
+    local priceSortBtn = CreateActionBtn(searchRow, 118, 20, "Fiyat: Az -> Cok", function()
+        if not ns.db then return end
+        local cur = ns.db.gearSortMode or "price_asc"
+        if cur == "price" or cur == "price_asc" then
+            ns.db.gearSortMode = "price_desc"
+        elseif cur == "price_desc" then
+            ns.db.gearSortMode = "ilvl"
+        else
+            ns.db.gearSortMode = "price_asc"
+        end
+        GearAdvisor:RefreshAll()
+    end)
+    priceSortBtn:SetPoint("LEFT", searchBg, "RIGHT", 6, 0)
+    f.priceSortBtn = priceSortBtn
+
+    local clearFilterBtn = CreateActionBtn(searchRow, 44, 20, "Sifirla", function()
+        searchQuery = ""
+        weaponHandFilter = "ALL"
+        weaponSubFilter = -1
+        wipe(selectedStats)
+        searchBox:SetText("")
+        GearAdvisor:RefreshAll()
+    end)
+    clearFilterBtn:SetPoint("RIGHT", searchRow, "RIGHT", 0, 0)
+
+    -- Coklu Efsun / Stat Secim Seridi (STA + STR + AGI + INT + ...)
+    local statBar = CreateFrame("Frame", nil, rightPanel, "BackdropTemplate")
+    statBar:SetPoint("TOPLEFT", searchRow, "BOTTOMLEFT", 0, -4)
+    statBar:SetPoint("TOPRIGHT", searchRow, "BOTTOMRIGHT", 0, -4)
+    statBar:SetHeight(24)
+    statBar:SetBackdrop({
+        bgFile = WHITE_TEX,
+        edgeFile = WHITE_TEX,
+        edgeSize = 1,
+        insets = { left = 1, right = 1, top = 1, bottom = 1 },
+    })
+    statBar:SetBackdropColor(0.055, 0.085, 0.14, 0.85)
+    statBar:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.10)
+    f.statBar = statBar
+
+    local sxStat = 5
+    for i = 1, #STAT_DEFS do
+        local sd = STAT_DEFS[i]
+        local sChip = CreateActionBtn(statBar, sd.w, 18, sd.label, function()
+            if selectedStats[sd.key] then
+                selectedStats[sd.key] = nil
+            else
+                selectedStats[sd.key] = true
+            end
+            GearAdvisor:RefreshAll()
+        end)
+        sChip.label:SetFont(FONT_MAIN, 10, "")
+        sChip:SetPoint("LEFT", statBar, "LEFT", sxStat, 0)
+        SetChipVisual(sChip, false, 0.28, 0.90, 0.58)
+        sChip._statKey = sd.key
+        statFilterBtns[i] = sChip
+        sxStat = sxStat + sd.w + 3
+    end
+
+    -- Dinamik Silah / Ikincil Siniflandirma Seridi (Slot 16 & 17 secilince acilir)
+    local weaponBar = CreateFrame("Frame", nil, rightPanel, "BackdropTemplate")
+    weaponBar:SetPoint("TOPLEFT", statBar, "BOTTOMLEFT", 0, -4)
+    weaponBar:SetPoint("TOPRIGHT", statBar, "BOTTOMRIGHT", 0, -4)
+    weaponBar:SetHeight(52)
+    weaponBar:SetBackdrop({
+        bgFile = WHITE_TEX,
+        edgeFile = WHITE_TEX,
+        edgeSize = 1,
+        insets = { left = 1, right = 1, top = 1, bottom = 1 },
+    })
+    weaponBar:SetBackdropColor(0.065, 0.10, 0.165, 0.85)
+    weaponBar:SetBackdropBorderColor(cr, cg, cb, 0.35)
+    weaponBar:Hide()
+    f.weaponBar = weaponBar
 
     local scroll = CreateFrame("ScrollFrame", "QuestGoToZGearScroll", rightPanel)
-    scroll:SetPoint("TOPLEFT", rightPanel, "TOPLEFT", 6, -30)
-    scroll:SetPoint("BOTTOMRIGHT", rightPanel, "BOTTOMRIGHT", -6, 26)
+    scroll:SetPoint("TOPLEFT", statBar, "BOTTOMLEFT", 0, -6)
+    scroll:SetPoint("BOTTOMRIGHT", rightPanel, "BOTTOMRIGHT", -8, 26)
     scroll:EnableMouseWheel(true)
 
     local scrollChild = CreateFrame("Frame", nil, scroll)
-    scrollChild:SetSize(336, 1)
+    scrollChild:SetSize(414, 1)
     scroll:SetScrollChild(scrollChild)
     scroll:SetScript("OnMouseWheel", function(selfS, delta)
         local cur = selfS:GetVerticalScroll() or 0
         local maxS = selfS:GetVerticalScrollRange() or 0
-        local nxt = math.max(0, math.min(maxS, cur - delta * 68))
+        local nxt = math.max(0, math.min(maxS, cur - delta * 76))
         selfS:SetVerticalScroll(nxt)
     end)
     f.scroll = scroll
@@ -1024,20 +1559,60 @@ local function EnsureMainFrame()
     local emptyListTxt = rightPanel:CreateFontString(nil, "OVERLAY")
     StyleFont(emptyListTxt, 11, 0.70, 0.76, 0.86)
     emptyListTxt:SetPoint("CENTER", scroll, "CENTER", 0, 10)
-    emptyListTxt:SetWidth(300)
+    emptyListTxt:SetWidth(340)
     emptyListTxt:SetJustifyH("CENTER")
     f.emptyListTxt = emptyListTxt
 
     local footerHint = rightPanel:CreateFontString(nil, "OVERLAY")
-    StyleFont(footerHint, 10, 0.65, 0.72, 0.82)
+    StyleFont(footerHint, 10, 0.62, 0.70, 0.80)
     footerHint:SetPoint("BOTTOMLEFT", rightPanel, "BOTTOMLEFT", 10, 7)
-    footerHint:SetText("Sol tik: Karakterde dene (+AH aciksa ara)  |  Shift+Tik: Link")
+    footerHint:SetText("Sol tik: Karakterde dene (+AH aciksa ara)  |  Shift+Tik: Chat linki")
+
+    -- =================================================================
+    -- SINIFA OZEL SILAH & EKIPMAN OZELLESTIRME PANELI (Sag panel icinde)
+    -- =================================================================
+    local classPrefPanel = CreateFrame("Frame", nil, rightPanel, "BackdropTemplate")
+    classPrefPanel:SetAllPoints(rightPanel)
+    classPrefPanel:SetFrameLevel(rightPanel:GetFrameLevel() + 10)
+    classPrefPanel:SetBackdrop({
+        bgFile = WHITE_TEX,
+        edgeFile = WHITE_TEX,
+        edgeSize = 1,
+        insets = { left = 1, right = 1, top = 1, bottom = 1 },
+    })
+    classPrefPanel:SetBackdropColor(0.045, 0.068, 0.115, 0.98)
+    classPrefPanel:SetBackdropBorderColor(cr, cg, cb, 0.65)
+    classPrefPanel:Hide()
+    f.classPrefPanel = classPrefPanel
+
+    local cpTitle = classPrefPanel:CreateFontString(nil, "OVERLAY")
+    StyleFont(cpTitle, 13, cr, cg, cb)
+    cpTitle:SetPoint("TOPLEFT", classPrefPanel, "TOPLEFT", 12, -10)
+    cpTitle:SetText((classRule.label or className) .. " — Ekipman & Silah Tercihleri")
+    f.cpTitle = cpTitle
+
+    local cpSub = classPrefPanel:CreateFontString(nil, "OVERLAY")
+    StyleFont(cpSub, 10, 0.70, 0.78, 0.88)
+    cpSub:SetPoint("TOPLEFT", cpTitle, "BOTTOMLEFT", 0, -3)
+    cpSub:SetText("Sadece sinifinin takabildigi silahlar gosterilir. Kapattiklarin AH listesinde ve ok isaretlerinde gizlenir.")
+
+    local cpDoneBtn = CreateActionBtn(classPrefPanel, 76, 22, "Tamam", function()
+        showClassPrefs = false
+        GearAdvisor:RefreshAll()
+    end)
+    cpDoneBtn:SetPoint("TOPRIGHT", classPrefPanel, "TOPRIGHT", -10, -10)
+    SetChipVisual(cpDoneBtn, true, 0.25, 0.88, 0.50)
+
+    local cpBody = CreateFrame("Frame", nil, classPrefPanel)
+    cpBody:SetPoint("TOPLEFT", classPrefPanel, "TOPLEFT", 12, -48)
+    cpBody:SetPoint("BOTTOMRIGHT", classPrefPanel, "BOTTOMRIGHT", -12, 12)
+    f.cpBody = cpBody
 
     -- =================================================================
     -- SEKME 2: AH TICARET (KAR) PANELI — Vendor Kari + Piyasa Alti Flip
     -- =================================================================
     local tradePanel = CreateFrame("Frame", nil, f)
-    tradePanel:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -34)
+    tradePanel:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -43)
     tradePanel:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 12)
     tradePanel:Hide()
     f.tradePanel = tradePanel
@@ -1045,15 +1620,15 @@ local function EnsureMainFrame()
     local tBar = CreateFrame("Frame", nil, tradePanel, "BackdropTemplate")
     tBar:SetPoint("TOPLEFT", tradePanel, "TOPLEFT", 0, 0)
     tBar:SetPoint("TOPRIGHT", tradePanel, "TOPRIGHT", 0, 0)
-    tBar:SetHeight(32)
+    tBar:SetHeight(34)
     tBar:SetBackdrop({
         bgFile = WHITE_TEX,
         edgeFile = WHITE_TEX,
         edgeSize = 1,
         insets = { left = 1, right = 1, top = 1, bottom = 1 },
     })
-    tBar:SetBackdropColor(0.06, 0.09, 0.15, 0.80)
-    tBar:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.14)
+    tBar:SetBackdropColor(0.06, 0.09, 0.145, 0.88)
+    tBar:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.11)
 
     local tFilterBtn = CreateActionBtn(tBar, 134, 20, "Tur: Tumu", function()
         if tradeFilter == "all" then
@@ -1075,10 +1650,11 @@ local function EnsureMainFrame()
     tSortBtn:SetPoint("LEFT", tFilterBtn, "RIGHT", 6, 0)
     f.tSortBtn = tSortBtn
 
-    local tScanBtn = CreateActionBtn(tBar, 72, 20, "AH Tara", function()
+    local tScanBtn = CreateActionBtn(tBar, 74, 22, "AH Tara", function()
         GearAdvisor:StartAHScan()
     end)
     tScanBtn:SetPoint("RIGHT", tBar, "RIGHT", -8, 0)
+    SetChipVisual(tScanBtn, true, 0.25, 0.85, 0.50)
 
     local tStatus = tBar:CreateFontString(nil, "OVERLAY")
     StyleFont(tStatus, 10, 0.72, 0.82, 0.92)
@@ -1095,8 +1671,8 @@ local function EnsureMainFrame()
         edgeSize = 1,
         insets = { left = 1, right = 1, top = 1, bottom = 1 },
     })
-    tBox:SetBackdropColor(0.05, 0.08, 0.13, 0.75)
-    tBox:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.12)
+    tBox:SetBackdropColor(0.05, 0.075, 0.125, 0.86)
+    tBox:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.10)
 
     local tHdr = tBox:CreateFontString(nil, "OVERLAY")
     StyleFont(tHdr, 11, 1.0, 0.86, 0.35)
@@ -1123,7 +1699,7 @@ local function EnsureMainFrame()
     tScroll:EnableMouseWheel(true)
 
     local tChild = CreateFrame("Frame", nil, tScroll)
-    tChild:SetSize(650, 1)
+    tChild:SetSize(744, 1)
     tScroll:SetScrollChild(tChild)
     tScroll:SetScript("OnMouseWheel", function(selfS, delta)
         local cur = selfS:GetVerticalScroll() or 0
@@ -1179,44 +1755,59 @@ local function GetOrCreateListRow(parent, idx)
     if row then return row end
 
     row = CreateFrame("Button", nil, parent, "BackdropTemplate")
-    row:SetSize(336, 36)
+    row:SetSize(412, 44)
     row:SetBackdrop({
         bgFile = WHITE_TEX,
         edgeFile = WHITE_TEX,
         edgeSize = 1,
         insets = { left = 1, right = 1, top = 1, bottom = 1 },
     })
-    row:SetBackdropColor(0.07, 0.10, 0.16, 0.78)
-    row:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.10)
+    row:SetBackdropColor(0.068, 0.098, 0.155, 0.86)
+    row:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.09)
 
-    local icon = row:CreateTexture(nil, "ARTWORK")
-    icon:SetSize(28, 28)
-    icon:SetPoint("LEFT", row, "LEFT", 5, 0)
+    -- Solda kalite renk seridi
+    local qStrip = row:CreateTexture(nil, "ARTWORK")
+    qStrip:SetSize(3, 40)
+    qStrip:SetPoint("LEFT", row, "LEFT", 1, 0)
+    row.qStrip = qStrip
+
+    local iconFrame = CreateFrame("Frame", nil, row, "BackdropTemplate")
+    iconFrame:SetSize(32, 32)
+    iconFrame:SetPoint("LEFT", qStrip, "RIGHT", 6, 0)
+    iconFrame:SetBackdrop({ edgeFile = WHITE_TEX, edgeSize = 1 })
+    row.iconFrame = iconFrame
+
+    local icon = iconFrame:CreateTexture(nil, "ARTWORK")
+    icon:SetPoint("TOPLEFT", 1, -1)
+    icon:SetPoint("BOTTOMRIGHT", -1, 1)
     icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
     row.icon = icon
 
     local nameTxt = row:CreateFontString(nil, "OVERLAY")
     StyleFont(nameTxt, 11, 1, 1, 1)
-    nameTxt:SetPoint("TOPLEFT", icon, "TOPRIGHT", 6, -1)
-    nameTxt:SetPoint("RIGHT", row, "RIGHT", -84, 0)
+    nameTxt:SetPoint("TOPLEFT", iconFrame, "TOPRIGHT", 8, -1)
+    nameTxt:SetPoint("RIGHT", row, "RIGHT", -96, 0)
     nameTxt:SetJustifyH("LEFT")
     nameTxt:SetWordWrap(false)
     row.nameTxt = nameTxt
 
     local subTxt = row:CreateFontString(nil, "OVERLAY")
     StyleFont(subTxt, 10, 0.72, 0.80, 0.90)
-    subTxt:SetPoint("BOTTOMLEFT", icon, "BOTTOMRIGHT", 6, 1)
+    subTxt:SetPoint("BOTTOMLEFT", iconFrame, "BOTTOMRIGHT", 8, 1)
+    subTxt:SetPoint("RIGHT", row, "RIGHT", -96, 0)
     subTxt:SetJustifyH("LEFT")
+    subTxt:SetWordWrap(false)
     row.subTxt = subTxt
 
     local priceTxt = row:CreateFontString(nil, "OVERLAY")
     StyleFont(priceTxt, 11, 1.0, 0.90, 0.55)
-    priceTxt:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+    priceTxt:SetPoint("RIGHT", row, "RIGHT", -8, 0)
     priceTxt:SetJustifyH("RIGHT")
     row.priceTxt = priceTxt
 
     row:SetScript("OnEnter", function(selfR)
-        selfR:SetBackdropBorderColor(0.45, 0.85, 1.0, 0.75)
+        selfR:SetBackdropColor(0.10, 0.15, 0.24, 0.96)
+        selfR:SetBackdropBorderColor(0.42, 0.82, 1.0, 0.75)
         if GameTooltip and selfR.item and selfR.item.link then
             GameTooltip:SetOwner(selfR, "ANCHOR_LEFT")
             pcall(GameTooltip.SetHyperlink, GameTooltip, selfR.item.link)
@@ -1224,7 +1815,8 @@ local function GetOrCreateListRow(parent, idx)
         end
     end)
     row:SetScript("OnLeave", function(selfR)
-        selfR:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.10)
+        selfR:SetBackdropColor(0.068, 0.098, 0.155, 0.86)
+        selfR:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.09)
         if GameTooltip then GameTooltip:Hide() end
     end)
     row:SetScript("OnClick", function(selfR)
@@ -1259,7 +1851,7 @@ local function GetOrCreateTradeRow(parent, idx)
     if row then return row end
 
     row = CreateFrame("Button", nil, parent, "BackdropTemplate")
-    row:SetSize(650, 34)
+    row:SetSize(740, 36)
     row:SetBackdrop({
         bgFile = WHITE_TEX,
         edgeFile = WHITE_TEX,
@@ -1469,8 +2061,336 @@ local function RefreshTradePanel()
     mainFrame.tScroll:SetVerticalScroll(0)
 end
 
+local function RefreshWeaponFilterBar()
+    if not mainFrame or not mainFrame.weaponBar then return end
+    local wb = mainFrame.weaponBar
+    local isWeapon = (selectedSlotID == 16)
+    local isOffhand = (selectedSlotID == 17)
+
+    if not (isWeapon or isOffhand) then
+        wb:Hide()
+        mainFrame.scroll:ClearAllPoints()
+        mainFrame.scroll:SetPoint("TOPLEFT", mainFrame.statBar, "BOTTOMLEFT", 0, -6)
+        mainFrame.scroll:SetPoint("BOTTOMRIGHT", mainFrame.rightPanel, "BOTTOMRIGHT", -8, 26)
+        return
+    end
+
+    local _, rule, _, cr, cg, cb = GetPlayerClassInfo()
+    local prefs = GetClassPrefs(false)
+
+    -- 1. Satir: El Tipi / Ikincil Kategorileri (sadece sinifin takabildikleri)
+    local handOptions = { { key = "ALL", label = "Tumu" } }
+    if isWeapon then
+        if rule.can1H then table.insert(handOptions, { key = "1H", label = "Tek El (1H)" }) end
+        if rule.can2H then table.insert(handOptions, { key = "2H", label = "Cift El (2H)" }) end
+        if rule.canRanged then table.insert(handOptions, { key = "RANGED", label = "Menzilli" }) end
+    else
+        if rule.canDualWield then table.insert(handOptions, { key = "1H", label = "Tek El (OH)" }) end
+        if rule.canShield then table.insert(handOptions, { key = "SHIELD", label = "Kalkan" }) end
+        if rule.canHoldable then table.insert(handOptions, { key = "HOLDABLE", label = "Off-Hand" }) end
+    end
+
+    local xPos = 6
+    for i = 1, math.max(#handOptions, #handFilterBtns) do
+        local opt = handOptions[i]
+        local btn = handFilterBtns[i]
+        if opt then
+            local w = math.max(52, #opt.label * 7 + 14)
+            if not btn then
+                btn = CreateActionBtn(wb, w, 19, opt.label, nil)
+                handFilterBtns[i] = btn
+            else
+                btn:SetSize(w, 19)
+                btn.label:SetText(opt.label)
+            end
+            btn:ClearAllPoints()
+            btn:SetPoint("TOPLEFT", wb, "TOPLEFT", xPos, -5)
+            btn:SetScript("OnClick", function()
+                weaponHandFilter = opt.key
+                weaponSubFilter = -1
+                GearAdvisor:RefreshAll()
+            end)
+            SetChipVisual(btn, weaponHandFilter == opt.key, cr, cg, cb)
+            btn:Show()
+            xPos = xPos + w + 4
+        elseif btn then
+            btn:Hide()
+        end
+    end
+
+    -- 2. Satir: Silah Alt Turleri (sadece sinifin takabildigi ve secili el tipine uyanlar)
+    local subOptions = {}
+    local showSubRow = isWeapon or (isOffhand and rule.canDualWield and (weaponHandFilter == "ALL" or weaponHandFilter == "1H"))
+    if showSubRow then
+        table.insert(subOptions, { id = -1, label = "Tum Turler" })
+        local classWeapons = GetSortedClassWeapons(rule)
+        for i = 1, #classWeapons do
+            local cw = classWeapons[i]
+            local allowedByPrefs = not (prefs.disabledWeapons and prefs.disabledWeapons[cw.id])
+            local handMatch = true
+            if isOffhand then
+                handMatch = (cw.info.hand == "1H")
+            elseif weaponHandFilter ~= "ALL" then
+                handMatch = (cw.info.hand == weaponHandFilter)
+            end
+            if allowedByPrefs and handMatch then
+                table.insert(subOptions, { id = cw.id, label = cw.info.short })
+            end
+        end
+    end
+
+    local sx = 6
+    local sy = -28
+    local maxW = 406
+    local rowsUsed = 1
+    for i = 1, math.max(#subOptions, #subFilterBtns) do
+        local opt = subOptions[i]
+        local btn = subFilterBtns[i]
+        if opt then
+            local w = math.max(46, #opt.label * 6.5 + 12)
+            if sx + w > maxW then
+                sx = 6
+                sy = sy - 21
+                rowsUsed = rowsUsed + 1
+            end
+            if not btn then
+                btn = CreateActionBtn(wb, w, 18, opt.label, nil)
+                btn.label:SetFont(FONT_MAIN, 10, "")
+                subFilterBtns[i] = btn
+            else
+                btn:SetSize(w, 18)
+                btn.label:SetText(opt.label)
+            end
+            btn:ClearAllPoints()
+            btn:SetPoint("TOPLEFT", wb, "TOPLEFT", sx, sy)
+            btn:SetScript("OnClick", function()
+                weaponSubFilter = opt.id
+                GearAdvisor:RefreshAll()
+            end)
+            SetChipVisual(btn, weaponSubFilter == opt.id, 0.35, 0.85, 1.0)
+            btn:Show()
+            sx = sx + w + 4
+        elseif btn then
+            btn:Hide()
+        end
+    end
+
+    local barH = (#subOptions > 0) and (30 + rowsUsed * 21) or 29
+    wb:SetHeight(barH)
+    wb:Show()
+
+    mainFrame.scroll:ClearAllPoints()
+    mainFrame.scroll:SetPoint("TOPLEFT", wb, "BOTTOMLEFT", 0, -6)
+    mainFrame.scroll:SetPoint("BOTTOMRIGHT", mainFrame.rightPanel, "BOTTOMRIGHT", -8, 26)
+end
+
+local classPrefHeaders = {}
+local classPrefPills = {}
+
+local function RefreshClassPrefsPanel()
+    if not mainFrame or not mainFrame.classPrefPanel then return end
+    local panel = mainFrame.classPrefPanel
+    panel:SetShown(showClassPrefs)
+    if not showClassPrefs then return end
+
+    local _, rule, className, cr, cg, cb = GetPlayerClassInfo()
+    local prefs = GetClassPrefs(false)
+    local body = mainFrame.cpBody
+
+    mainFrame.cpTitle:SetText((rule.label or className) .. " — Ekipman & Silah Tercihleri")
+
+    for i = 1, #classPrefHeaders do classPrefHeaders[i]:Hide() end
+    for i = 1, #classPrefPills do classPrefPills[i]:Hide() end
+    local hIdx = 0
+    local pIdx = 0
+
+    local function GetOrCreateHeader(text, yOff)
+        hIdx = hIdx + 1
+        local obj = classPrefHeaders[hIdx]
+        if not obj then
+            obj = body:CreateFontString(nil, "OVERLAY")
+            StyleFont(obj, 11, 0.92, 0.84, 0.45)
+            classPrefHeaders[hIdx] = obj
+        end
+        obj:ClearAllPoints()
+        obj:SetPoint("TOPLEFT", body, "TOPLEFT", 0, yOff)
+        obj:SetText(text)
+        obj:Show()
+        return obj
+    end
+
+    local function GetOrCreatePill(w, h, text, active, ar, ag, ab, xOff, yOff, onClick)
+        pIdx = pIdx + 1
+        local btn = classPrefPills[pIdx]
+        if not btn then
+            btn = CreateActionBtn(body, w, h, text, onClick)
+            classPrefPills[pIdx] = btn
+        else
+            btn:SetSize(w, h)
+            btn.label:SetText(text)
+            btn:SetScript("OnClick", onClick)
+        end
+        btn:ClearAllPoints()
+        btn:SetPoint("TOPLEFT", body, "TOPLEFT", xOff, yOff)
+        SetChipVisual(btn, active, ar, ag, ab)
+        btn:Show()
+        return btn
+    end
+
+    local y = 0
+
+    -- 1) Hizli Hazir Sablonlar (Sinifa Ozel)
+    GetOrCreateHeader("Hizli Sablonlar (" .. (rule.label or className) .. "):", y)
+    y = y - 20
+    local presets = {
+        { label = "Tumu", fn = function() GetClassPrefs(true) end },
+    }
+    if rule.can2H then
+        table.insert(presets, {
+            label = "Sadece Cift El (2H)",
+            fn = function()
+                local p = GetClassPrefs(false)
+                p.allow1H = false
+                p.allow2H = true
+                p.allowRanged = false
+                p.allowOffhand1H = false
+                p.allowShield = false
+                p.allowHoldable = false
+                p.disabledWeapons = {}
+            end,
+        })
+    end
+    if rule.can1H then
+        table.insert(presets, {
+            label = "Sadece Tek El (1H)",
+            fn = function()
+                local p = GetClassPrefs(false)
+                p.allow1H = true
+                p.allow2H = false
+                p.allowRanged = false
+                p.allowOffhand1H = rule.canDualWield
+                p.allowShield = rule.canShield
+                p.allowHoldable = rule.canHoldable
+                p.disabledWeapons = {}
+            end,
+        })
+    end
+    if rule.canShield then
+        table.insert(presets, {
+            label = "1H + Kalkan",
+            fn = function()
+                local p = GetClassPrefs(false)
+                p.allow1H = true
+                p.allow2H = false
+                p.allowRanged = false
+                p.allowOffhand1H = false
+                p.allowShield = true
+                p.allowHoldable = false
+                p.disabledWeapons = {}
+            end,
+        })
+    end
+    if rule.canRanged then
+        table.insert(presets, {
+            label = "Sadece Menzilli",
+            fn = function()
+                local p = GetClassPrefs(false)
+                p.allow1H = false
+                p.allow2H = false
+                p.allowRanged = true
+                p.allowOffhand1H = false
+                p.allowShield = false
+                p.allowHoldable = false
+                p.disabledWeapons = {}
+            end,
+        })
+    end
+
+    local px = 0
+    for i = 1, #presets do
+        local pr = presets[i]
+        local w = math.max(64, #pr.label * 6.8 + 16)
+        if px + w > 400 then
+            px = 0
+            y = y - 26
+        end
+        GetOrCreatePill(w, 22, pr.label, false, cr, cg, cb, px, y, function()
+            pr.fn()
+            weaponHandFilter = "ALL"
+            weaponSubFilter = -1
+            GearAdvisor:RefreshAll()
+        end)
+        px = px + w + 6
+    end
+    y = y - 34
+
+    -- 2) El Tipi & Ikincil El Secenekleri (Yalnizca sinifin takabildikleri)
+    GetOrCreateHeader("El Tipi & Ikincil El Tercihleri:", y)
+    y = y - 20
+    local handToggles = {}
+    if rule.can1H then
+        table.insert(handToggles, { label = "Tek El (1H)", get = function() return prefs.allow1H end, toggle = function() prefs.allow1H = not prefs.allow1H end })
+    end
+    if rule.can2H then
+        table.insert(handToggles, { label = "Cift El (2H)", get = function() return prefs.allow2H end, toggle = function() prefs.allow2H = not prefs.allow2H end })
+    end
+    if rule.canRanged then
+        table.insert(handToggles, { label = "Menzilli", get = function() return prefs.allowRanged end, toggle = function() prefs.allowRanged = not prefs.allowRanged end })
+    end
+    if rule.canDualWield then
+        table.insert(handToggles, { label = "Ikincil: Tek El", get = function() return prefs.allowOffhand1H end, toggle = function() prefs.allowOffhand1H = not prefs.allowOffhand1H end })
+    end
+    if rule.canShield then
+        table.insert(handToggles, { label = "Ikincil: Kalkan", get = function() return prefs.allowShield end, toggle = function() prefs.allowShield = not prefs.allowShield end })
+    end
+    if rule.canHoldable then
+        table.insert(handToggles, { label = "Ikincil: Off-Hand", get = function() return prefs.allowHoldable end, toggle = function() prefs.allowHoldable = not prefs.allowHoldable end })
+    end
+
+    px = 0
+    for i = 1, #handToggles do
+        local ht = handToggles[i]
+        local w = math.max(92, #ht.label * 6.8 + 18)
+        if px + w > 400 then
+            px = 0
+            y = y - 28
+        end
+        GetOrCreatePill(w, 24, ht.label, ht.get(), 0.28, 0.90, 0.50, px, y, function()
+            ht.toggle()
+            GearAdvisor:RefreshAll()
+        end)
+        px = px + w + 6
+    end
+    y = y - 36
+
+    -- 3) Sinifa Ozel Silah Alt Turleri
+    GetOrCreateHeader("Giyilebilir Silah Turleri (Ac / Kapa):", y)
+    y = y - 20
+    local classWeapons = GetSortedClassWeapons(rule)
+    px = 0
+    for i = 1, #classWeapons do
+        local cw = classWeapons[i]
+        local isOn = not (prefs.disabledWeapons and prefs.disabledWeapons[cw.id])
+        local w = 94
+        if px + w > 400 then
+            px = 0
+            y = y - 28
+        end
+        GetOrCreatePill(w, 24, cw.info.name, isOn, cr, cg, cb, px, y, function()
+            prefs.disabledWeapons[cw.id] = isOn and true or nil
+            if weaponSubFilter == cw.id and prefs.disabledWeapons[cw.id] then
+                weaponSubFilter = -1
+            end
+            GearAdvisor:RefreshAll()
+        end)
+        px = px + w + 6
+    end
+end
+
 function GearAdvisor:RefreshAll()
     if not mainFrame or not mainFrame:IsShown() then return end
+
+    local _, classRule, className, cr, cg, cb = GetPlayerClassInfo()
 
     -- Aktif sekme gorunurlugu
     local isTrade = (activeTab == "trade")
@@ -1480,37 +2400,59 @@ function GearAdvisor:RefreshAll()
     mainFrame.tradePanel:SetShown(isTrade)
 
     if isTrade then
-        mainFrame.tabGearBtn:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.18)
-        mainFrame.tabGearBtn.label:SetTextColor(0.80, 0.85, 0.92)
-        mainFrame.tabTradeBtn:SetBackdropBorderColor(0.35, 1.0, 0.50, 0.90)
-        mainFrame.tabTradeBtn.label:SetTextColor(0.35, 1.0, 0.50)
+        SetChipVisual(mainFrame.tabGearBtn, false)
+        SetChipVisual(mainFrame.tabTradeBtn, true, 0.30, 0.95, 0.50)
+        SetChipVisual(mainFrame.classPrefBtn, false, cr, cg, cb)
         RefreshTradePanel()
         return
     else
-        mainFrame.tabGearBtn:SetBackdropBorderColor(1.0, 0.85, 0.25, 0.90)
-        mainFrame.tabGearBtn.label:SetTextColor(1.0, 0.88, 0.35)
-        mainFrame.tabTradeBtn:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.18)
-        mainFrame.tabTradeBtn.label:SetTextColor(0.80, 0.85, 0.92)
+        SetChipVisual(mainFrame.tabGearBtn, true, 1.0, 0.84, 0.25)
+        SetChipVisual(mainFrame.tabTradeBtn, false)
+        mainFrame.classPrefBtn.label:SetText((classRule.label or className) .. " Ayari")
+        SetChipVisual(mainFrame.classPrefBtn, showClassPrefs, cr, cg, cb)
     end
 
     local sortMode = (ns.db and ns.db.gearSortMode) or "price_asc"
     if sortMode == "price" or sortMode == "price_asc" then
-        mainFrame.sortBtn.label:SetText("Fiyat (Ucuz)")
+        mainFrame.sortBtn.label:SetText("Fiyat: Az->Cok")
+        if mainFrame.priceSortBtn then
+            mainFrame.priceSortBtn.label:SetText("Fiyat: Az -> Cok")
+            SetChipVisual(mainFrame.priceSortBtn, true, 1.0, 0.82, 0.25)
+        end
     elseif sortMode == "price_desc" then
-        mainFrame.sortBtn.label:SetText("Fiyat (Pahali)")
+        mainFrame.sortBtn.label:SetText("Fiyat: Cok->Az")
+        if mainFrame.priceSortBtn then
+            mainFrame.priceSortBtn.label:SetText("Fiyat: Cok -> Az")
+            SetChipVisual(mainFrame.priceSortBtn, true, 1.0, 0.55, 0.25)
+        end
     else
         mainFrame.sortBtn.label:SetText("Sirala: iLvl")
+        if mainFrame.priceSortBtn then
+            mainFrame.priceSortBtn.label:SetText("Sirala: iLvl")
+            SetChipVisual(mainFrame.priceSortBtn, true, 0.35, 0.82, 1.0)
+        end
     end
 
     if mainFrame.upgFilterBtn then
         if onlyUpgradesFilter then
             mainFrame.upgFilterBtn.label:SetText("Sadece +iLvl")
-            mainFrame.upgFilterBtn.label:SetTextColor(0.35, 1.0, 0.50)
-            mainFrame.upgFilterBtn:SetBackdropBorderColor(0.30, 0.95, 0.45, 0.85)
+            SetChipVisual(mainFrame.upgFilterBtn, true, 0.30, 0.95, 0.50)
         else
             mainFrame.upgFilterBtn.label:SetText("Yukselt: Tumu")
-            mainFrame.upgFilterBtn.label:SetTextColor(0.95, 0.97, 1.0)
-            mainFrame.upgFilterBtn:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.24)
+            SetChipVisual(mainFrame.upgFilterBtn, false)
+        end
+    end
+
+    if mainFrame.qualBtn then
+        if minQualityFilter == 4 then
+            mainFrame.qualBtn.label:SetText("Kalite: Mor+")
+            SetChipVisual(mainFrame.qualBtn, true, 0.72, 0.32, 1.0)
+        elseif minQualityFilter == 3 then
+            mainFrame.qualBtn.label:SetText("Kalite: Mavi+")
+            SetChipVisual(mainFrame.qualBtn, true, 0.20, 0.65, 1.0)
+        else
+            mainFrame.qualBtn.label:SetText("Kalite: Yesil+")
+            SetChipVisual(mainFrame.qualBtn, false)
         end
     end
 
@@ -1523,11 +2465,15 @@ function GearAdvisor:RefreshAll()
         if totalCached > 0 then
             mainFrame.scanStatusText:SetText(string.format("%s | %d esya", FormatAge(store.t), totalCached))
         else
-            mainFrame.scanStatusText:SetText("AH'ye gidip 'AH Tara'ya basin")
+            mainFrame.scanStatusText:SetText("AH'de 'AH Tara'ya basin")
         end
     end
 
-    -- 1) Sol 16 slotu ve yesil yukseltme oklarini guncelle
+    -- 1) Sol 16 slotu, ort. iLvl ve yesil yukseltme oklarini guncelle
+    local totalIlvl = 0
+    local equippedCount = 0
+    local upgradeSlotCount = 0
+
     for i = 1, #SLOT_DEFS do
         local def = SLOT_DEFS[i]
         local sBtn = slotButtons[def.slotID]
@@ -1536,18 +2482,28 @@ function GearAdvisor:RefreshAll()
             if eq then
                 sBtn.icon:SetTexture(eq.icon or def.emptyTex)
                 local r, g, b = GetQualityRGB(eq.quality)
-                sBtn:SetBackdropBorderColor(r, g, b, 0.85)
-                sBtn.ilvlTxt:SetText(eq.ilvl > 0 and tostring(eq.ilvl) or "")
+                sBtn:SetBackdropBorderColor(r, g, b, 0.90)
+                if eq.ilvl > 0 then
+                    sBtn.ilvlTxt:SetText(tostring(eq.ilvl))
+                    sBtn.ilvlBg:Show()
+                    totalIlvl = totalIlvl + eq.ilvl
+                    equippedCount = equippedCount + 1
+                else
+                    sBtn.ilvlTxt:SetText("")
+                    sBtn.ilvlBg:Hide()
+                end
             else
                 sBtn.icon:SetTexture(def.emptyTex)
-                sBtn:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.22)
+                sBtn:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.18)
                 sBtn.ilvlTxt:SetText("")
+                sBtn.ilvlBg:Hide()
             end
 
             sBtn.selBorder:SetShown(def.slotID == selectedSlotID)
 
-            local ups = GetUpgradesForSlot(def.slotID, true)
+            local ups = GetUpgradesForSlot(def.slotID, true, false)
             if #ups > 0 then
+                upgradeSlotCount = upgradeSlotCount + 1
                 sBtn.arrowBtn:Show()
             else
                 sBtn.arrowBtn:Hide()
@@ -1555,20 +2511,45 @@ function GearAdvisor:RefreshAll()
         end
     end
 
-    -- 2) Sag listede secili slotun AH esyalarini goster
+    if mainFrame.charSummaryTxt then
+        local okN, pName = ns:SafeGlobal("UnitName", "player")
+        local avgIlvl = (equippedCount > 0) and math.floor((totalIlvl / equippedCount) + 0.5) or 0
+        mainFrame.charSummaryTxt:SetText(string.format("%s  |cff9aa8bc•  Ort. iLvl %d|r", (okN and ns:IsSafeString(pName)) and pName or className, avgIlvl))
+    end
+    if mainFrame.upgradeSummaryTxt then
+        if upgradeSlotCount > 0 then
+            mainFrame.upgradeSummaryTxt:SetText(string.format("%d slotta yukseltme", upgradeSlotCount))
+            mainFrame.upgradeSummaryTxt:SetTextColor(0.35, 1.0, 0.52)
+        else
+            mainFrame.upgradeSummaryTxt:SetText("Yukseltme yok")
+            mainFrame.upgradeSummaryTxt:SetTextColor(0.60, 0.68, 0.78)
+        end
+    end
+
+    -- 2) Coklu Efsun/Stat chiplerini, silah siniflandirma seridini ve sinif ayar panelini guncelle
+    for i = 1, #statFilterBtns do
+        local sChip = statFilterBtns[i]
+        if sChip and sChip._statKey then
+            SetChipVisual(sChip, selectedStats[sChip._statKey] == true, 0.28, 0.90, 0.58)
+        end
+    end
+    RefreshWeaponFilterBar()
+    RefreshClassPrefsPanel()
+
+    -- 3) Sag listede secili slotun AH esyalarini goster
     local selDef = SLOT_BY_ID[selectedSlotID] or SLOT_DEFS[1]
     local eqSel = GetEquippedSlotInfo(selDef.slotID)
     local curIlvl = (eqSel and eqSel.ilvl) or 0
-    local items = GetUpgradesForSlot(selDef.slotID, onlyUpgradesFilter)
+    local items = GetUpgradesForSlot(selDef.slotID, onlyUpgradesFilter, true)
 
-    mainFrame.listHdr:SetText(string.format("%s (Mevcut: %d iLvl) — %d AH esyasi", selDef.name, curIlvl, #items))
+    mainFrame.listHdr:SetText(string.format("%s  |cff9aa8bc(Mevcut: %d iLvl)|r  —  %d esya", selDef.name, curIlvl, #items))
 
     if #items == 0 then
         for i = 1, #listRows do listRows[i]:Hide() end
         if totalCached == 0 then
             mainFrame.emptyListTxt:SetText("Henuz AH verisi yok.\nAuction House (Muzayede Evi) acip 'AH Tara' butonuna basin (veya Auctionator Full Scan yapin).")
         else
-            mainFrame.emptyListTxt:SetText(string.format("Lv %d-%d araliginda '%s' icin uygun AH esyasi bulunamadi.", minLvlFilter, maxLvlFilter, selDef.name))
+            mainFrame.emptyListTxt:SetText(string.format("Secili filtrelerde '%s' icin uygun AH esyasi bulunamadi.\n(Level araligi, silah filtresi veya %s Ayari'ni kontrol edin.)", selDef.name, classRule.label or className))
         end
         mainFrame.emptyListTxt:Show()
         mainFrame.scrollChild:SetHeight(1)
@@ -1576,19 +2557,24 @@ function GearAdvisor:RefreshAll()
     end
 
     mainFrame.emptyListTxt:Hide()
-    local maxShow = math.min(#items, 60)
+    local maxShow = math.min(#items, 70)
     for i = 1, math.max(maxShow, #listRows) do
         local row = (i <= maxShow) and GetOrCreateListRow(mainFrame.scrollChild, i) or listRows[i]
         local item = (i <= maxShow) and items[i] or nil
         if row and item then
             row.item = item
             row:ClearAllPoints()
-            row:SetPoint("TOPLEFT", mainFrame.scrollChild, "TOPLEFT", 0, -((i - 1) * 39))
+            row:SetPoint("TOPLEFT", mainFrame.scrollChild, "TOPLEFT", 0, -((i - 1) * 48))
             row.icon:SetTexture(item.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
 
             local r, g, b = GetQualityRGB(item.quality)
+            row.qStrip:SetColorTexture(r, g, b, 0.92)
+            row.iconFrame:SetBackdropBorderColor(r, g, b, 0.85)
             row.nameTxt:SetText(item.name or "?")
             row.nameTxt:SetTextColor(r, g, b)
+
+            local typeTag = GetItemTypeBadge(item)
+            local tagStr = (typeTag ~= "") and ("|cff66c8ff[" .. typeTag .. "]|r  ") or ""
 
             local diff = (item.ilvl or 0) - curIlvl
             local diffStr = ""
@@ -1597,14 +2583,15 @@ function GearAdvisor:RefreshAll()
             elseif diff < 0 then
                 diffStr = string.format(" |cffff5555(%d)|r", diff)
             end
-            row.subTxt:SetText(string.format("iLvl %d%s  •  Req Lv %d", item.ilvl or 0, diffStr, item.reqLvl or 1))
+            local statStr = FormatItemStatSummary(item)
+            row.subTxt:SetText(string.format("%siLvl %d%s  •  Lv %d%s", tagStr, item.ilvl or 0, diffStr, item.reqLvl or 1, statStr))
             row.priceTxt:SetText(FormatGold(item.price))
             row:Show()
         elseif row then
             row:Hide()
         end
     end
-    mainFrame.scrollChild:SetHeight(maxShow * 39 + 4)
+    mainFrame.scrollChild:SetHeight(maxShow * 48 + 4)
     mainFrame.scroll:SetVerticalScroll(0)
 end
 

@@ -757,41 +757,222 @@ function Comfort:OnPlayerLevelUp(newLevel)
 end
 
 -- =====================================================================
--- 9) Ekipman Dayanikliligi (< %30) Uyarisi
+-- 9) Ekipman Dayanikliligi (< %50) Ust Uyari Bandi + Otomatik Tamir
 -- =====================================================================
 local durabilityAlertSent = false
+local durabilityBanner = nil
+local durabilityDismissedAtPct = nil
+
+local function FormatRepairCopper(copper)
+    copper = math.floor(tonumber(copper) or 0)
+    if copper <= 0 then return "0c" end
+    local g = math.floor(copper / 10000)
+    local s = math.floor((copper % 10000) / 100)
+    local c = copper % 100
+    if g > 0 then
+        return string.format("|cffffd700%dg|r |cffc7c7cf%ds|r |cffeda55f%dc|r", g, s, c)
+    elseif s > 0 then
+        return string.format("|cffc7c7cf%ds|r |cffeda55f%dc|r", s, c)
+    end
+    return string.format("|cffeda55f%dc|r", c)
+end
+
+local function EnsureDurabilityBanner()
+    if durabilityBanner then return durabilityBanner end
+
+    local f = CreateFrame("Frame", "QuestGoToZDurabilityBanner", UIParent, "BackdropTemplate")
+    f:SetSize(372, 42)
+    f:SetPoint("TOP", UIParent, "TOP", 0, -48)
+    f:SetFrameStrata("HIGH")
+    f:SetClampedToScreen(true)
+    f:SetBackdrop({
+        bgFile = "Interface\\Buttons\\WHITE8X8",
+        edgeFile = "Interface\\Buttons\\WHITE8X8",
+        edgeSize = 1,
+        insets = { left = 1, right = 1, top = 1, bottom = 1 },
+    })
+    f:SetBackdropColor(0.14, 0.04, 0.04, 0.92)
+    f:SetBackdropBorderColor(1.0, 0.45, 0.18, 0.90)
+
+    local accent = f:CreateTexture(nil, "ARTWORK")
+    accent:SetWidth(4)
+    accent:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -1)
+    accent:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 1, 1)
+    accent:SetColorTexture(1.0, 0.35, 0.18, 1.0)
+    f.accent = accent
+
+    local icon = f:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(24, 24)
+    icon:SetPoint("LEFT", accent, "RIGHT", 10, 0)
+    icon:SetTexture("Interface\\Minimap\\Tracking\\Repair")
+    f.icon = icon
+
+    local mainTxt = f:CreateFontString(nil, "OVERLAY")
+    mainTxt:SetFont("Fonts\\ARIALN.TTF", 13, "")
+    mainTxt:SetShadowOffset(1, -1)
+    mainTxt:SetShadowColor(0, 0, 0, 1)
+    mainTxt:SetTextColor(1.0, 0.88, 0.35)
+    mainTxt:SetPoint("TOPLEFT", icon, "TOPRIGHT", 10, 2)
+    mainTxt:SetText("Ekipmanlarini tamir etmeden gitme!")
+    f.mainTxt = mainTxt
+
+    local subTxt = f:CreateFontString(nil, "OVERLAY")
+    subTxt:SetFont("Fonts\\ARIALN.TTF", 10, "")
+    subTxt:SetShadowOffset(1, -1)
+    subTxt:SetShadowColor(0, 0, 0, 1)
+    subTxt:SetTextColor(0.95, 0.65, 0.55)
+    subTxt:SetPoint("BOTTOMLEFT", icon, "BOTTOMRIGHT", 10, -2)
+    f.subTxt = subTxt
+
+    local closeBtn = CreateFrame("Button", nil, f)
+    closeBtn:SetSize(18, 18)
+    closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -6, -6)
+    local closeTxt = closeBtn:CreateFontString(nil, "OVERLAY")
+    closeTxt:SetFont("Fonts\\ARIALN.TTF", 12, "")
+    closeTxt:SetPoint("CENTER", 0, 0)
+    closeTxt:SetTextColor(0.80, 0.80, 0.85)
+    closeTxt:SetText("x")
+    closeBtn:SetScript("OnEnter", function() closeTxt:SetTextColor(1.0, 0.35, 0.35) end)
+    closeBtn:SetScript("OnLeave", function() closeTxt:SetTextColor(0.80, 0.80, 0.85) end)
+    closeBtn:SetScript("OnClick", function()
+        durabilityDismissedAtPct = f._lastPct
+        if not ns:IsInCombat() then
+            f:Hide()
+        end
+    end)
+
+    f:Hide()
+    durabilityBanner = f
+    return f
+end
 
 function Comfort:CheckDurabilityAlert()
     local db = ns.db or ns.DEFAULTS
     if not db.durabilityAlert then
         durabilityAlertSent = false
+        durabilityDismissedAtPct = nil
+        if durabilityBanner and durabilityBanner:IsShown() then
+            ns:RunOutOfCombat("hide_durability_banner", function()
+                if durabilityBanner then durabilityBanner:Hide() end
+            end)
+        end
         return
     end
 
     local lowestPct = 100
+    local damagedCount = 0
     for slot = 1, 18 do
         local okD, cur, maxVal = ns:SafeGlobal("GetInventoryItemDurability", slot)
         if okD and ns:IsSafeNumber(cur) and ns:IsSafeNumber(maxVal) and maxVal > 0 then
             local pct = (cur / maxVal) * 100
+            if pct < 50 then
+                damagedCount = damagedCount + 1
+            end
             if pct < lowestPct then
                 lowestPct = pct
             end
         end
     end
 
-    if lowestPct < 30 then
+    local rounded = math.floor(lowestPct + 0.5)
+
+    if lowestPct < 50 then
+        -- Kullanici kapattiysa ancak dayaniklilik daha da duserse yeniden goster
+        if durabilityDismissedAtPct and rounded >= durabilityDismissedAtPct then
+            return
+        end
+        durabilityDismissedAtPct = nil
+
+        ns:RunOutOfCombat("show_durability_banner", function()
+            local b = EnsureDurabilityBanner()
+            b._lastPct = rounded
+            if lowestPct < 25 then
+                b:SetBackdropColor(0.20, 0.03, 0.03, 0.94)
+                b:SetBackdropBorderColor(1.0, 0.22, 0.22, 0.95)
+                b.accent:SetColorTexture(1.0, 0.20, 0.20, 1.0)
+                b.mainTxt:SetTextColor(1.0, 0.45, 0.35)
+            else
+                b:SetBackdropColor(0.14, 0.07, 0.02, 0.92)
+                b:SetBackdropBorderColor(1.0, 0.62, 0.18, 0.92)
+                b.accent:SetColorTexture(1.0, 0.65, 0.18, 1.0)
+                b.mainTxt:SetTextColor(1.0, 0.88, 0.35)
+            end
+            b.subTxt:SetText(string.format("En dusuk dayaniklilik: %%%d  •  %d parca hasarli", rounded, damagedCount))
+            b:Show()
+        end)
+
         if not durabilityAlertSent then
             durabilityAlertSent = true
             local playerMapID, px, py, mapWidth, mapHeight = ns:GetPlayerPosition()
             local services = self:GetNearestServices(playerMapID, px, py, mapWidth, mapHeight)
             local vendor = services[1]
             local extra = vendor and (" En yakin satici/tamirci: |cffffff00" .. vendor.title .. "|r") or ""
-            ns:Print(string.format("|cffff5555Ekipman dayanikliligi %%%d altina dustu!|r%s", math.floor(lowestPct + 0.5), extra))
+            ns:Print(string.format("|cffff6644Ekipmanlarini tamir etmeden gitme!|r (En dusuk: %%%d)%s", rounded, extra))
         end
     else
         durabilityAlertSent = false
+        durabilityDismissedAtPct = nil
+        if durabilityBanner and durabilityBanner:IsShown() then
+            ns:RunOutOfCombat("hide_durability_banner", function()
+                if durabilityBanner then durabilityBanner:Hide() end
+            end)
+        end
     end
 end
+
+-- Tamirci NPC acilinca otomatik tamir (ayar aciksa)
+function Comfort:TryAutoRepair()
+    local db = ns.db or ns.DEFAULTS
+    if not db.autoRepair then
+        return
+    end
+
+    local okCan, canMerchantRepair = ns:SafeGlobal("CanMerchantRepair")
+    if not (okCan and canMerchantRepair) then
+        return
+    end
+
+    local okCost, repairCost, canRepair = ns:SafeGlobal("GetRepairAllCost")
+    if not (okCost and canRepair and ns:IsSafeNumber(repairCost) and repairCost > 0) then
+        return
+    end
+
+    local okMoney, money = ns:SafeGlobal("GetMoney")
+    if not (okMoney and ns:IsSafeNumber(money)) then
+        return
+    end
+
+    if money < repairCost then
+        ns:Print("|cffff5555Otomatik tamir icin yeterli altin yok!|r Gerekli: " .. FormatRepairCopper(repairCost))
+        return
+    end
+
+    local okRep = ns:SafeGlobal("RepairAllItems", false)
+    if okRep then
+        ns:Print("|cff33ff66Ekipmanlar otomatik tamir edildi:|r " .. FormatRepairCopper(repairCost))
+        ns:TrySafeC("C_Timer", "After", 0.3, function()
+            Comfort:CheckDurabilityAlert()
+        end)
+    end
+end
+
+ns:RegisterCallback("MERCHANT_SHOW", function()
+    Comfort:TryAutoRepair()
+end)
+
+ns:RegisterCallback("PLAYER_LOGIN", function()
+    ns:TrySafeC("C_Timer", "After", 1.0, function()
+        Comfort:CheckDurabilityAlert()
+    end)
+end)
+
+ns:RegisterCallback("PLAYER_ALIVE", function()
+    Comfort:CheckDurabilityAlert()
+end)
+
+ns:RegisterCallback("PLAYER_UNGHOST", function()
+    Comfort:CheckDurabilityAlert()
+end)
 
 ns:RegisterCallback("QUEST_COMPLETE", function()
     Comfort:HighlightBestSellReward()

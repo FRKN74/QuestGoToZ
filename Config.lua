@@ -483,7 +483,7 @@ local function CreateConfigFrame()
     -- =================================================================
     local p2 = panels[2]
 
-    local qListBox = CreateGroupBox(p2, "Gorev Listesi & Yonlendirme", 0, 186)
+    local qListBox = CreateGroupBox(p2, "Gorev Listesi & Yonlendirme", 0, 212)
     CreateCheckbox(f, qListBox, "Levelling ile devam (al + yap)", 10, -28,
         function() return ns.db.levelingMode end,
         function(v) ns.db.levelingMode = v end
@@ -536,8 +536,12 @@ local function CreateConfigFrame()
         function() return ns.db.showRewardHighlight end,
         function(v) ns.db.showRewardHighlight = v end
     )
+    CreateCheckbox(f, qListBox, "1-60 Zincir & XP onerisi", 206, -184,
+        function() return ns.db.showLevelingAdvisor ~= false end,
+        function(v) ns.db.showLevelingAdvisor = v end
+    )
 
-    local distBox = CreateGroupBox(p2, "Mesafe Esikleri & Ok Renkleri", -196, 202)
+    local distBox = CreateGroupBox(p2, "Mesafe Esikleri & Ok Renkleri", -222, 202)
     CreateSlider(f, distBox, "QuestGoToZNearbySlider", "Yakin Esigi",
         50, 500, 10, 14, -40, 174, " m",
         function() return ns.db.nearbyRadius end,
@@ -647,61 +651,73 @@ local function CreateConfigFrame()
     end
     table.insert(f.controls, sHealBox)
 
-    local tankBox = CreateGroupBox(p3, "Tank & Threat Meter", -146, 112)
-    CreateCheckbox(f, tankBox, "Tank aggro renkleri (Yesil=sende / Turuncu / Kirmizi=degil)", 10, -28,
+    local tankBox = CreateGroupBox(p3, "Tank, Threat & Nisan Uyarisi", -146, 134)
+    CreateCheckbox(f, tankBox, "Tank aggro renkleri (Yesil=sende / Turuncu / Kirmizi=degil)", 10, -26,
         function() return ns.db.tankThreatColors end,
         function(v)
             ns.db.tankThreatColors = v
             if ns.QuestMobs then ns.QuestMobs:RefreshThreatColors() end
         end
     )
-    CreateCheckbox(f, tankBox, "Threat Meter goster", 10, -54,
+    CreateCheckbox(f, tankBox, "Threat / DMG Meter goster", 10, -52,
         function() return ns.db.showThreatMeter end,
         function(v) ns.db.showThreatMeter = v end
     )
-    CreateCheckbox(f, tankBox, "Sadece threat varken goster", 206, -54,
+    CreateCheckbox(f, tankBox, "Sadece threat varken goster", 206, -52,
         function() return ns.db.threatOnlyInCombat end,
         function(v) ns.db.threatOnlyInCombat = v end
     )
-    CreateCheckbox(f, tankBox, "Pull Aggro cizgisi", 10, -80,
+    CreateCheckbox(f, tankBox, "Pull Aggro cizgisi", 10, -78,
         function() return ns.db.threatShowPullLine ~= false end,
         function(v) ns.db.threatShowPullLine = v end
     )
-    CreateCheckbox(f, tankBox, "Petleri dahil et", 206, -80,
+    CreateCheckbox(f, tankBox, "Petleri dahil et", 206, -78,
         function() return ns.db.threatIncludePets ~= false end,
         function(v) ns.db.threatIncludePets = v end
     )
+    CreateCheckbox(f, tankBox, "Bana Nisan Alanlar (Hedef)", 10, -104,
+        function() return ns.db.showTargetAlert ~= false end,
+        function(v) ns.db.showTargetAlert = v end
+    )
+    CreateCheckbox(f, tankBox, "Sadece dusmanlari goster", 206, -104,
+        function() return ns.db.targetAlertEnemiesOnly ~= false end,
+        function(v) ns.db.targetAlertEnemiesOnly = v end
+    )
 
-    local bagBox = CreateGroupBox(p3, "Levelling Rahatligi & Yardimcilar", -266, 134)
-    CreateCheckbox(f, bagBox, "Cantada daha iyi esya oku", 10, -28,
+    local bagBox = CreateGroupBox(p3, "Levelling Rahatligi & Yardimcilar", -286, 144)
+    CreateCheckbox(f, bagBox, "Cantada daha iyi esya oku", 10, -24,
         function() return ns.db.showUpgradeArrows end,
         function(v) ns.db.showUpgradeArrows = v end
     )
-    CreateCheckbox(f, bagBox, "Canta %90 satici uyarisi", 10, -54,
+    CreateCheckbox(f, bagBox, "Canta %90 satici uyarisi", 10, -48,
         function() return ns.db.bagFullVendorAlert end,
         function(v) ns.db.bagFullVendorAlert = v end
     )
-    CreateCheckbox(f, bagBox, "Dayaniklilik (<%30) uyarisi", 10, -80,
+    CreateCheckbox(f, bagBox, "Dayaniklilik (<%50) ust uyari", 10, -72,
         function() return ns.db.durabilityAlert end,
         function(v) ns.db.durabilityAlert = v end
     )
-    CreateCheckbox(f, bagBox, "Meslek Egitmeni Filtresi", 10, -106,
+    CreateCheckbox(f, bagBox, "Otomatik tamir et (NPC acilinca)", 10, -96,
+        function() return ns.db.autoRepair ~= false end,
+        function(v) ns.db.autoRepair = v end
+    )
+    CreateCheckbox(f, bagBox, "Meslek Egitmeni Filtresi", 10, -120,
         function() return ns.db.showTrainerFilter ~= false end,
         function(v) ns.db.showTrainerFilter = v end
     )
-    CreateCheckbox(f, bagBox, "En yakin hizmetler", 206, -28,
+    CreateCheckbox(f, bagBox, "En yakin hizmetler", 206, -24,
         function() return ns.db.showNearestServices end,
         function(v) ns.db.showNearestServices = v end
     )
-    CreateCheckbox(f, bagBox, "Level up kontrol ozeti", 206, -54,
+    CreateCheckbox(f, bagBox, "Level up kontrol ozeti", 206, -48,
         function() return ns.db.levelUpChecklist end,
         function(v) ns.db.levelUpChecklist = v end
     )
-    CreateCheckbox(f, bagBox, "AH Ekipman Ekrani (Minimap)", 206, -80,
+    CreateCheckbox(f, bagBox, "AH Ekipman Ekrani (Minimap)", 206, -72,
         function() return ns.db.showGearAdvisorBtn ~= false end,
         function(v) ns.db.showGearAdvisorBtn = v end
     )
-    CreateCheckbox(f, bagBox, "GearQuest (Av + Tooltip +%)", 206, -106,
+    CreateCheckbox(f, bagBox, "GearQuest (Av + Tooltip +%)", 206, -96,
         function() return ns.db.showGearQuestBtn ~= false end,
         function(v)
             ns.db.showGearQuestBtn = v
@@ -819,6 +835,12 @@ local function CreateConfigFrame()
             x = ns.DEFAULTS.sessionPos.x,
             y = ns.DEFAULTS.sessionPos.y,
         }
+        ns.db.targetAlertPos = {
+            point = ns.DEFAULTS.targetAlertPos.point,
+            relativePoint = ns.DEFAULTS.targetAlertPos.relativePoint,
+            x = ns.DEFAULTS.targetAlertPos.x,
+            y = ns.DEFAULTS.targetAlertPos.y,
+        }
         if ns.Arrow then ns.Arrow:ApplyPosition() end
         if ns.Nearby then ns.Nearby:ApplyPosition() end
         if ns.Comfort then ns.Comfort:ApplyQuestItemPosition() end
@@ -826,6 +848,7 @@ local function CreateConfigFrame()
         if ns.PartyFrames then ns.PartyFrames:ApplyPosition() end
         if ns.ThreatMeter then ns.ThreatMeter:ApplyPosition() end
         if ns.SessionTracker then ns.SessionTracker:ApplyPosition() end
+        if ns.TargetAlert then ns.TargetAlert:ApplyPosition() end
         ns:Print("Cerceve konumlari ve boyutlari sifirlandi.")
     end)
     resetPosBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 14)
@@ -940,6 +963,18 @@ SlashCmdList["QUESTGOTOZ"] = function(msg)
     elseif cmd == "banka" or cmd == "bank" then
         if ns.BankViewer then
             ns.BankViewer:Toggle()
+        end
+    elseif cmd == "nisan test" or cmd == "target test" then
+        if ns.TargetAlert then
+            ns.TargetAlert:ToggleTest()
+        end
+    elseif cmd == "nisan" or cmd == "target" then
+        if ns.TargetAlert then
+            ns.TargetAlert:Toggle()
+        end
+    elseif cmd == "rota" or cmd == "route" or cmd == "zincir" then
+        if ns.LevelingAdvisor then
+            ns.LevelingAdvisor:ToggleRouteFrame()
         end
     else
         Config:Toggle()

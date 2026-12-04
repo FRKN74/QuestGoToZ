@@ -7,6 +7,7 @@
 
 Core.lua
 Waypoint.lua
+LevelingAdvisor.lua
 SmartQuest.lua
 Comfort.lua
 PartySync.lua
@@ -17,6 +18,8 @@ GearQuest.lua
 TrainerFilter.lua
 SessionTracker.lua
 BankViewer.lua
+ChatTranslateLink.lua
+TargetAlert.lua
 NearbyQuests.lua
 Arrow.lua
 QuestMobs.lua

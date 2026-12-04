@@ -469,14 +469,6 @@ local function OnEvent(_, event, arg1)
             end
         end
 
-    elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then
-        local okI, _, subevent, _, srcGUID = ns:SafeGlobal("CombatLogGetCurrentEventInfo")
-        if okI and ns:IsSafeString(subevent) and subevent == "PARTY_KILL" then
-            if not playerGUID or (ns:IsSafeString(srcGUID) and srcGUID == playerGUID) then
-                RecordKill()
-            end
-        end
-
     elseif event == "CHAT_MSG_LOOT" then
         if ns:IsSafeString(arg1) then
             local link = arg1:match("(|c%x+|Hitem:.-|h.-|h|r)")
@@ -507,7 +499,8 @@ ns:RegisterCallback("PLAYER_LOGIN", function()
         eventFrame:RegisterEvent("PLAYER_MONEY")
         eventFrame:RegisterEvent("CHAT_MSG_COMBAT_XP_GAIN")
         eventFrame:RegisterEvent("CHAT_MSG_LOOT")
-        pcall(eventFrame.RegisterEvent, eventFrame, "COMBAT_LOG_EVENT_UNFILTERED")
+        -- Midnight (12.0+ / Forever) COMBAT_LOG_EVENT_UNFILTERED kaydini yasakladigi icin
+        -- mob kesimleri CHAT_MSG_COMBAT_XP_GAIN uzerinden izlenir.
         eventFrame:SetScript("OnEvent", OnEvent)
     end
     SnapshotBaselines()

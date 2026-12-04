@@ -407,13 +407,12 @@ function CombatText:RunTest()
 end
 
 local combatEventFrame = CreateFrame("Frame", "QuestGoToZCombatTextEventFrame")
-combatEventFrame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+-- Midnight (12.0+ / Forever) COMBAT_LOG_EVENT_UNFILTERED kaydini yasakladigi icin
+-- yalnizca izinli UNIT_COMBAT eventi kullanilir.
 combatEventFrame:RegisterEvent("UNIT_COMBAT")
 combatEventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 combatEventFrame:SetScript("OnEvent", function(_, event, ...)
-    if event == "COMBAT_LOG_EVENT_UNFILTERED" then
-        OnCombatLogEvent()
-    elseif event == "UNIT_COMBAT" then
+    if event == "UNIT_COMBAT" then
         OnUnitCombat(...)
     elseif event == "PLAYER_ENTERING_WORLD" then
         ApplyPortraitHitIndicatorState()
