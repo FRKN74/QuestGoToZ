@@ -183,6 +183,11 @@ local function CreateMinimapOverlay()
         pr:Hide()
         f.pingRings[i] = pr
     end
+    local mStar = f:CreateTexture(nil, "OVERLAY", nil, 7)
+    mStar:SetSize(18, 18)
+    mStar:SetTexture("Interface\\TargetingFrame\\UI-RaidTargetingIcon_1")
+    mStar:Hide()
+    f.pingStar = mStar
 
     -- Questie tarzi Minimap gorev ikonlari (hover tooltip + tikla yonlendir destekli buton havuzu)
     for i = 1, MAX_MINIMAP_PINS do
@@ -334,6 +339,9 @@ local function HideMinimapPing()
         for i = 1, #minimapOverlay.pingRings do
             minimapOverlay.pingRings[i]:Hide()
         end
+    end
+    if minimapOverlay and minimapOverlay.pingStar then
+        minimapOverlay.pingStar:Hide()
     end
 end
 
@@ -605,6 +613,9 @@ local function HideWorldMapPing()
             worldMapGuide.pingRings[i]:Hide()
         end
     end
+    if worldMapGuide and worldMapGuide.pingStar then
+        worldMapGuide.pingStar:Hide()
+    end
 end
 
 local function EnsureWorldMapGuide(canvas)
@@ -671,6 +682,11 @@ local function EnsureWorldMapGuide(canvas)
             pr:Hide()
             f.pingRings[i] = pr
         end
+        local wStar = f:CreateTexture(nil, "OVERLAY", nil, 7)
+        wStar:SetSize(24, 24)
+        wStar:SetTexture("Interface\\TargetingFrame\\UI-RaidTargetingIcon_1")
+        wStar:Hide()
+        f.pingStar = wStar
 
         worldMapGuide = f
     elseif worldMapGuide:GetParent() ~= canvas and not ns:IsInCombat() then
@@ -865,14 +881,8 @@ local function UpdateNPCPingAnimations(playerMapID, px, py, mapWidth, mapHeight,
         return
     end
 
-    local pr, pg, pb
-    if activePing.kind == "turnin" then
-        pr, pg, pb = 0.20, 1.0, 0.45 -- Teslim NPC: Parlak Yesil
-    elseif activePing.kind == "available" then
-        pr, pg, pb = 1.0, 0.85, 0.18 -- Gorev Alma NPC: Parlak Altin
-    else
-        pr, pg, pb = 0.30, 0.88, 1.0 -- Genel Ping: Camgobegi
-    end
+    -- Sari Yildiz (UI-RaidTargetingIcon_1) ping rengi
+    local pr, pg, pb = 1.0, 0.86, 0.15
 
     -- 1) Minimap Ping Dalgalari
     if minimapOverlay and minimapOverlay.pingRings and Minimap and Minimap:IsShown()
@@ -909,6 +919,13 @@ local function UpdateNPCPingAnimations(playerMapID, px, py, mapWidth, mapHeight,
                 ring:SetPoint("CENTER", Minimap, "CENTER", mx, my)
                 ring:Show()
             end
+            if minimapOverlay.pingStar then
+                local starSz = 18 + math.sin(elapsed * 8.0) * 3
+                minimapOverlay.pingStar:SetSize(starSz, starSz)
+                minimapOverlay.pingStar:ClearAllPoints()
+                minimapOverlay.pingStar:SetPoint("CENTER", Minimap, "CENTER", mx, my)
+                minimapOverlay.pingStar:Show()
+            end
         else
             HideMinimapPing()
         end
@@ -936,6 +953,13 @@ local function UpdateNPCPingAnimations(playerMapID, px, py, mapWidth, mapHeight,
                     ring:ClearAllPoints()
                     ring:SetPoint("CENTER", canvas, "TOPLEFT", ex, ey)
                     ring:Show()
+                end
+                if g.pingStar then
+                    local starSz = 24 + math.sin(elapsed * 8.0) * 4
+                    g.pingStar:SetSize(starSz, starSz)
+                    g.pingStar:ClearAllPoints()
+                    g.pingStar:SetPoint("CENTER", canvas, "TOPLEFT", ex, ey)
+                    g.pingStar:Show()
                 end
             else
                 HideWorldMapPing()

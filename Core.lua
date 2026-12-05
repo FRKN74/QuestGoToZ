@@ -1,7 +1,7 @@
 local addonName, ns = ...
 
 ns.name = addonName
-ns.version = "1.5.5"
+ns.version = "1.5.6"
 
 -- Varsayilan SavedVariables profil ayarlari
 ns.DEFAULTS = {
