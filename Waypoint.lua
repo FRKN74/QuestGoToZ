@@ -834,7 +834,7 @@ local function RenderWorldMapPinTooltip(selfPin)
             GameTooltip:AddLine("Kategori: " .. d.serviceLabel, 0.55, 0.88, 1.0)
         end
         GameTooltip:AddLine(" ")
-        GameTooltip:AddLine(string.format("Konum: %.1f, %.1f  |  Sol tik: Yol goster  |  Sag tik: Pingle", d.x * 100, d.y * 100), 0.72, 0.80, 0.90)
+        GameTooltip:AddLine(string.format("Konum: %.1f, %.1f  |  Sol tik: Pingle & Yol goster", d.x * 100, d.y * 100), 0.72, 0.80, 0.90)
         GameTooltip:Show()
         return
     end
@@ -941,7 +941,7 @@ local function RenderWorldMapPinTooltip(selfPin)
     end
 
     GameTooltip:AddLine(" ")
-    GameTooltip:AddLine(string.format("Konum: %.1f, %.1f  |  Sol tik: Yol goster  |  Sag tik: NPC Pingle", d.x * 100, d.y * 100), 0.72, 0.80, 0.90)
+    GameTooltip:AddLine(string.format("Konum: %.1f, %.1f  |  Sol tik: Yol goster  |  Cift tik / Sag tik: Pingle", d.x * 100, d.y * 100), 0.72, 0.80, 0.90)
     GameTooltip:Show()
 end
 
@@ -1013,17 +1013,49 @@ local function GetOrCreateWorldMapPin(index)
             title = d.title,
             zoneName = ns:GetMapName(d.mapID),
             isComplete = (d.pinType == "completed"),
-            isAvailable = (d.pinType == "available"),
+            isAvailable = (d.pinType == "available" or d.pinType == "locked"),
             isService = (d.pinType == "service"),
         }
-        -- Sag tik: NPC konumunu haritada & minimapte dogrudan pingle
+        local pingKind = (d.pinType == "service" and "service")
+            or (d.pinType == "completed" and "turnin")
+            or ((d.pinType == "available" or d.pinType == "locked") and "available")
+            or "quest"
+
+        -- Sag tik: dogrudan pingle
         if button == "RightButton" then
             if type(ns.PingQuestNPC) == "function" then
-                ns:PingQuestNPC(locData, d.pinType == "completed" and "turnin" or (d.pinType == "available" and "available" or "quest"))
+                ns:PingQuestNPC(locData, pingKind)
             end
             return
         end
-        -- Sol tik: Harita pinlemeden ic rota cizgisini (Minimap + M) ve oku bu goreve cevir
+
+        -- Hizmet NPC'si (AH, Banka, Flight, Tamirci, Egitmen vb.): tek sol tikta hemen pingle + rota goster
+        if d.pinType == "service" then
+            if type(ns.PingQuestNPC) == "function" then
+                ns:PingQuestNPC(locData, "service")
+            end
+            ns:ToggleQuestWaypoint(d.questID, locData)
+            return
+        end
+
+        -- Gorevler: tek sol tik rota gosterir, cift sol tik (0.45 sn icinde) haritada & minimapte pingler
+        local now = (type(_G.GetTime) == "function" and _G.GetTime()) or 0
+        local isDouble = (selfPin._lastClickTime and (now - selfPin._lastClickTime) <= 0.45 and selfPin._lastClickQid == d.questID)
+        selfPin._lastClickTime = now
+        selfPin._lastClickQid = d.questID
+
+        if isDouble then
+            selfPin._lastClickTime = 0
+            if type(ns.PingQuestNPC) == "function" then
+                ns:PingQuestNPC(locData, pingKind)
+            end
+            -- Cift tikta waypoint kapanmasin, acik degilse ac
+            if ns.activeQuestID ~= d.questID then
+                ns:ToggleQuestWaypoint(d.questID, locData)
+            end
+            return
+        end
+
         ns:ToggleQuestWaypoint(d.questID, locData)
     end)
 
