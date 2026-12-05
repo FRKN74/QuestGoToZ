@@ -1702,7 +1702,7 @@ local MAP_FILTER_DEFS = {
     { key = "quests_active",    label = "Aktif Gorevler",            def = true,  icon = "Interface\\GossipFrame\\BattleMasterGossipIcon", color = {1.0, 0.45, 0.35} },
     { key = "quests_completed", label = "Tamamlanan / Teslim (?)",   def = true,  icon = "Interface\\GossipFrame\\ActiveQuestIcon",        color = {0.25, 1.0, 0.45} },
     { key = "quests_available", label = "Alinabilir Gorevler (!)",   def = true,  icon = "Interface\\GossipFrame\\AvailableQuestIcon",     color = {1.0, 0.85, 0.20} },
-    { key = "quests_locked",    label = "Acik Olmayan / Zincir (!)", def = true,  icon = "Interface\\GossipFrame\\AvailableQuestIcon",     color = {0.72, 0.78, 0.88} },
+    { key = "quests_locked",    label = "Acik Olmayan / Zincir (!)", def = true,  icon = "Interface\\GossipFrame\\AvailableQuestIcon",     color = {0.25, 0.90, 1.0} },
     { key = "service_ah",       label = "Muzayede Evi (AH)",         def = true,  icon = "Interface\\Minimap\\Tracking\\Auctioneer",       color = {1.0, 0.84, 0.25} },
     { key = "service_bank",     label = "Banka",                     def = true,  icon = "Interface\\Minimap\\Tracking\\Banker",           color = {0.95, 0.78, 0.30} },
     { key = "service_flight",   label = "Ucus Noktasi (Flight)",     def = true,  icon = "Interface\\Minimap\\Tracking\\FlightMaster",     color = {0.35, 0.88, 1.0} },
@@ -2232,21 +2232,17 @@ function Waypoint:RefreshWorldMapCompletedCircles()
             pin.icon:SetVertexColor(1, 1, 1, 1)
             pin.icon:Show()
         elseif pt.pinType == "locked" then
-            -- Henuz acik olmayan / on kosullu zincir gorevi (gumus/gri !)
-            pin:SetSize(16, 16)
+            -- Henuz acik olmayan / on kosullu zincir gorevi (parlak turkuaz/mavi !)
+            pin:SetSize(19, 19)
             pin.fill:Hide()
-            if isSelected then
-                pin.ring:SetSize(20, 20)
-                pin.ring:SetVertexColor(0.70, 0.78, 0.92, 0.80)
-                pin.ring:Show()
-            else
-                pin.ring:Hide()
-            end
+            pin.ring:SetSize(isSelected and 24 or 20, isSelected and 24 or 20)
+            pin.ring:SetVertexColor(0.15, 0.88, 1.0, isSelected and 0.95 or 0.65)
+            pin.ring:Show()
             pin.ring2:Hide()
-            pin.icon:SetSize(14, 14)
+            pin.icon:SetSize(17, 17)
             pin.icon:SetTexture("Interface\\GossipFrame\\AvailableQuestIcon")
             pin.icon:SetTexCoord(0, 1, 0, 1)
-            pin.icon:SetVertexColor(0.68, 0.74, 0.84, 0.88)
+            pin.icon:SetVertexColor(0.30, 0.94, 1.0, 1.0)
             pin.icon:Show()
         else
             -- Tamamen saydam, arkasiz ve bordersiz (mob rozetiyle ayni el/kilic)
