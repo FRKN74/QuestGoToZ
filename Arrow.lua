@@ -902,7 +902,7 @@ starMarkFrame:SetScript("OnEvent", function()
     end
 end)
 
-function ns:PingQuestNPC(loc, kind)
+function ns:PingQuestNPC(loc, kind, fromRemote)
     if type(loc) ~= "table" or not self:IsSafeNumber(loc.mapID)
         or not self:IsSafeNumber(loc.x) or not self:IsSafeNumber(loc.y) then
         return
@@ -924,6 +924,11 @@ function ns:PingQuestNPC(loc, kind)
     pendingStarTargetName = loc.title
     if type(_G.UnitExists) == "function" and _G.UnitExists("target") then
         TryMarkTargetYellowStar("target", loc.title)
+    end
+
+    -- 3) Gruptaysak tum grup uyelerine canli ping + resmi [Map Pin] linki yayinla
+    if not fromRemote and type(self.PartySync) == "table" and type(self.PartySync.BroadcastPing) == "function" then
+        self.PartySync:BroadcastPing(loc, kind)
     end
 
     -- Kisa ping sesi (Sessiz mod kapaliysa)

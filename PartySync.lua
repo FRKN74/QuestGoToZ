@@ -165,9 +165,70 @@ function PartySync:RequestQuestStatus(questID)
     ns:TrySafeC("C_ChatInfo", "SendAddonMessage", PREFIX, "Q:" .. tostring(questID), channel)
 end
 
+local lastPingBroadcastAt = 0
+
+-- Gruptaki tum uyelere canli Sari Yildiz pingi + tiklanabilir resmi Blizzard [Map Pin] gonder
+function PartySync:BroadcastPing(loc, kind)
+    if type(loc) ~= "table" or not ns:IsSafeNumber(loc.mapID) or not ns:IsSafeNumber(loc.x) or not ns:IsSafeNumber(loc.y) then
+        return
+    end
+    local channel = GetGroupChannel()
+    if not channel then return end
+
+    local now = GetNow()
+    if (now - lastPingBroadcastAt) < 1.5 then
+        return
+    end
+    lastPingBroadcastAt = now
+
+    local safeTitle = (ns:IsSafeString(loc.title) and loc.title ~= "") and loc.title:gsub("[\r\n|:]", " "):sub(1, 60) or "NPC"
+    local xInt = math.floor(loc.x * 10000 + 0.5)
+    local yInt = math.floor(loc.y * 10000 + 0.5)
+
+    -- 1) QuestGoToZ kullanan tum grup uyelerinin harita & minimapinde aninda Sari Yildiz pingi yak
+    local payload = string.format("P:%d:%d:%d:%s", loc.mapID, xInt, yInt, safeTitle)
+    ns:TrySafeC("C_ChatInfo", "SendAddonMessage", PREFIX, payload, channel)
+
+    -- 2) Grupta addon olmayanlar dahil herkesin gormesi icin resmi Blizzard [Map Pin] + {rt1} (Sari Yildiz) paylas
+    local pinLink = nil
+    if type(_G.C_Map) == "table" and type(_G.C_Map.GetUserWaypointHyperlink) == "function" then
+        local okL, lnk = pcall(_G.C_Map.GetUserWaypointHyperlink)
+        if okL and ns:IsSafeString(lnk) and lnk ~= "" then
+            pinLink = lnk
+        end
+    end
+    if type(_G.SendChatMessage) == "function" then
+        local coordText = string.format("(%.1f, %.1f)", loc.x * 100, loc.y * 100)
+        local chatMsg = pinLink
+            and string.format("{rt1} %s %s %s", safeTitle, coordText, pinLink)
+            or string.format("{rt1} %s %s", safeTitle, coordText)
+        pcall(_G.SendChatMessage, chatMsg, channel)
+    end
+end
+
 local function ParseIncoming(sender, message)
     local db = ns.db or ns.DEFAULTS
     if not db.partySync then return end
+
+    -- Gruptan gelen canli Sari Yildiz Ping'i: "P:mapID:x10000:y10000:title"
+    if type(message) == "string" and message:sub(1, 2) == "P:" then
+        local myName = type(_G.UnitName) == "function" and _G.UnitName("player") or ""
+        local shortSender = (type(sender) == "string" and (sender:match("^([^%-]+)") or sender)) or ""
+        if shortSender ~= "" and myName ~= "" and shortSender:lower() == myName:lower() then
+            return -- Kendi pingimizi tekrar calistirma
+        end
+        local mStr, xStr, yStr, title = message:match("^P:(%d+):(%d+):(%d+):(.*)$")
+        local mID, xi, yi = tonumber(mStr), tonumber(xStr), tonumber(yStr)
+        if mID and xi and yi and type(ns.PingQuestNPC) == "function" then
+            ns:PingQuestNPC({
+                mapID = mID,
+                x = xi / 10000,
+                y = yi / 10000,
+                title = (title and title ~= "" and (shortSender .. ": " .. title)) or shortSender,
+            }, "party", true)
+        end
+        return
+    end
     if not ns:IsSafeString(sender) or not ns:IsSafeString(message) then return end
 
     local shortSender = StripRealm(sender)
