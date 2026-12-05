@@ -1569,7 +1569,8 @@ function Waypoint:CollectMapQuestPoints(mapID)
         end
     end
 
-    -- 4) QuestieDB uzerinden bolgedeki HENUZ ACIK OLMAYAN / ZINCIR gorevleri de haritada goster
+    -- 4) QuestieDB uzerinden bolgedeki gecerli alinabilir & kilitli zincir gorevlerini goster
+    --    (Event/tekrarlanabilir, karsi faction, exclusiveTo, nextQuest tamamlanmis veya meslek/itibar kilitli hayalet gorevler ELENIR)
     local areaID = GetAreaIDForUiMap(mapID)
     if areaID and type(_G.QuestDB) == "table" and type(_G.QuestDB.GetAllIds) == "function" then
         if not ns._zoneQuestsCache then
@@ -1583,7 +1584,7 @@ function Waypoint:CollectMapQuestPoints(mapID)
                         local started = GetQuestDBField(qid, "startedBy")
                         if type(started) == "table" then
                             local addedAreas = {}
-                            local function AddStarterSpawns(spawnsTbl)
+                            local function AddStarterSpawns(spawnsTbl, starterNpcID)
                                 if type(spawnsTbl) ~= "table" then return end
                                 for aID, coords in pairs(spawnsTbl) do
                                     if type(aID) == "number" and not addedAreas[aID] and type(coords) == "table" and #coords > 0 then
@@ -1599,6 +1600,7 @@ function Waypoint:CollectMapQuestPoints(mapID)
                                                 qid = qid,
                                                 x = pt[1] / 100,
                                                 y = pt[2] / 100,
+                                                npcID = starterNpcID,
                                             }
                                         end
                                     end
@@ -1607,13 +1609,13 @@ function Waypoint:CollectMapQuestPoints(mapID)
                             if type(started[1]) == "table" and type(ndb) == "table" and type(ndb.Get) == "function" then
                                 for _, npcID in ipairs(started[1]) do
                                     local okS, sp = pcall(ndb.Get, npcID, "spawns")
-                                    if okS then AddStarterSpawns(sp) end
+                                    if okS then AddStarterSpawns(sp, npcID) end
                                 end
                             end
                             if type(started[2]) == "table" and type(odb) == "table" and type(odb.Get) == "function" then
                                 for _, objID in ipairs(started[2]) do
                                     local okS, sp = pcall(odb.Get, objID, "spawns")
-                                    if okS then AddStarterSpawns(sp) end
+                                    if okS then AddStarterSpawns(sp, nil) end
                                 end
                             end
                         end
@@ -1627,6 +1629,9 @@ function Waypoint:CollectMapQuestPoints(mapID)
             local playerLvl = (type(_G.UnitLevel) == "function" and _G.UnitLevel("player")) or 60
             local _, _, raceID = (type(_G.UnitRace) == "function" and _G.UnitRace("player")) or nil
             local _, _, classID = (type(_G.UnitClass) == "function" and _G.UnitClass("player")) or nil
+            local playerFaction = (type(_G.UnitFactionGroup) == "function" and _G.UnitFactionGroup("player")) or nil
+            local playerFactionChar = (playerFaction == "Alliance") and "A" or ((playerFaction == "Horde") and "H" or nil)
+
             local playerRaceMask = (type(raceID) == "number" and raceID > 0) and (2 ^ (raceID - 1)) or 0
             if type(_G.LibQuestieDB) == "table" and type(_G.LibQuestieDB.Constants) == "table"
                 and type(_G.LibQuestieDB.Constants.raceMaskById) == "table" and raceID then
@@ -1634,58 +1639,121 @@ function Waypoint:CollectMapQuestPoints(mapID)
             end
             local playerClassMask = (type(classID) == "number" and classID > 0) and (2 ^ (classID - 1)) or 0
             local band = (type(_G.bit) == "table" and _G.bit.band) or nil
+            local ndb = _G.NpcDB
+
+            local function IsQuestEliminated(qid, starterNpcID)
+                -- 1. Irk / sinif kontrolu
+                local reqRaces = GetQuestDBField(qid, "requiredRaces")
+                if band and type(reqRaces) == "number" and reqRaces > 0 and playerRaceMask > 0 then
+                    if band(reqRaces, playerRaceMask) == 0 then return true end
+                end
+                local reqClasses = GetQuestDBField(qid, "requiredClasses")
+                if band and type(reqClasses) == "number" and reqClasses > 0 and playerClassMask > 0 then
+                    if band(reqClasses, playerClassMask) == 0 then return true end
+                end
+
+                -- 2. Baslatici NPC faction kontrolu (Alliance'a Horde NPC'si gosterme!)
+                if starterNpcID and playerFactionChar and type(ndb) == "table" and type(ndb.Get) == "function" then
+                    local okF, fStr = pcall(ndb.Get, starterNpcID, "friendlyToFaction")
+                    if okF and type(fStr) == "string" and fStr ~= "" and not fStr:find(playerFactionChar, 1, true) then
+                        return true
+                    end
+                end
+
+                -- 3. Tekrarlanabilir / sezonluk event gorevlerini ele (specialFlags bit 1 veya 2)
+                local spFlags = GetQuestDBField(qid, "specialFlags")
+                if band and type(spFlags) == "number" and spFlags > 0 and band(spFlags, 3) ~= 0 then
+                    return true
+                end
+
+                -- 4. Meslek / ozel buyu / itibar / max seviye sinirli gorevleri ele
+                if GetQuestDBField(qid, "requiredSkill") ~= nil then return true end
+                if GetQuestDBField(qid, "requiredSpell") ~= nil then return true end
+                if GetQuestDBField(qid, "requiredSpecialization") ~= nil then return true end
+                if GetQuestDBField(qid, "requiredMinRep") ~= nil then return true end
+                if GetQuestDBField(qid, "requiredMaxRep") ~= nil then return true end
+                local maxLvl = GetQuestDBField(qid, "requiredMaxLevel")
+                if type(maxLvl) == "number" and maxLvl > 0 and playerLvl > maxLvl then
+                    return true
+                end
+                local parentQ = GetQuestDBField(qid, "parentQuest")
+                if type(parentQ) == "number" and parentQ > 0 and not IsOnQuestSafe(parentQ) then
+                    return true
+                end
+
+                -- 5. Zaten ilerlenmis veya birbirini iptal eden (exclusive/breadcrumb/next) gorevleri ele
+                local nextQ = GetQuestDBField(qid, "nextQuestInChain")
+                if type(nextQ) == "number" and nextQ > 0 and (IsQuestDoneSafe(nextQ) or IsOnQuestSafe(nextQ)) then
+                    return true
+                end
+                local bcFor = GetQuestDBField(qid, "breadcrumbForQuestId")
+                if type(bcFor) == "number" and bcFor > 0 and (IsQuestDoneSafe(bcFor) or IsOnQuestSafe(bcFor)) then
+                    return true
+                end
+                local availUntil = GetQuestDBField(qid, "availableUntilCompleted")
+                if type(availUntil) == "number" and availUntil > 0 and IsQuestDoneSafe(availUntil) then
+                    return true
+                end
+                local disBy = GetQuestDBField(qid, "disabledByQuest")
+                if type(disBy) == "number" and disBy > 0 and IsOnQuestSafe(disBy) then
+                    return true
+                end
+                local excl = GetQuestDBField(qid, "exclusiveTo")
+                if type(excl) == "table" then
+                    for _, exId in ipairs(excl) do
+                        if type(exId) == "number" and (IsQuestDoneSafe(exId) or IsOnQuestSafe(exId)) then
+                            return true
+                        end
+                    end
+                end
+
+                -- 6. Cok yuksek seviye (oyuncudan +10 seviyeden fazla) gorevlerle haritayi bogma
+                local reqLvl = GetQuestDBField(qid, "requiredLevel")
+                if type(reqLvl) == "number" and reqLvl > (playerLvl + 10) then
+                    return true
+                end
+
+                return false
+            end
 
             for i = 1, #zoneList do
                 local item = zoneList[i]
                 local qid = item.qid
-                if not seen[qid] and not IsQuestDoneSafe(qid) and not IsOnQuestSafe(qid) then
-                    local reqRaces = GetQuestDBField(qid, "requiredRaces")
-                    local reqClasses = GetQuestDBField(qid, "requiredClasses")
-                    local raceOk = true
-                    local classOk = true
-                    if band and type(reqRaces) == "number" and reqRaces > 0 and playerRaceMask > 0 then
-                        raceOk = (band(reqRaces, playerRaceMask) ~= 0)
-                    end
-                    if band and type(reqClasses) == "number" and reqClasses > 0 and playerClassMask > 0 then
-                        classOk = (band(reqClasses, playerClassMask) ~= 0)
+                if not seen[qid] and not IsQuestDoneSafe(qid) and not IsOnQuestSafe(qid) and not IsQuestEliminated(qid, item.npcID) then
+                    local reasons = {}
+                    local reqLvl = GetQuestDBField(qid, "requiredLevel")
+                    if type(reqLvl) == "number" and reqLvl > playerLvl then
+                        reasons[#reasons + 1] = "Seviye " .. tostring(reqLvl) .. " gerekli"
                     end
 
-                    if raceOk and classOk then
-                        local reasons = {}
-                        local reqLvl = GetQuestDBField(qid, "requiredLevel")
-                        if type(reqLvl) == "number" and reqLvl > playerLvl then
-                            reasons[#reasons + 1] = "Seviye " .. tostring(reqLvl) .. " gerekli"
+                    local preS = GetQuestDBField(qid, "preQuestSingle")
+                    if type(preS) == "table" and #preS > 0 then
+                        local anyDone = false
+                        for _, pid in ipairs(preS) do
+                            if IsQuestDoneSafe(pid) then anyDone = true; break end
                         end
+                        if not anyDone then
+                            local pName = GetQuestDBField(preS[1], "name") or ("#" .. tostring(preS[1]))
+                            reasons[#reasons + 1] = "On gorev: " .. pName
+                        end
+                    end
 
-                        local preS = GetQuestDBField(qid, "preQuestSingle")
-                        if type(preS) == "table" and #preS > 0 then
-                            local anyDone = false
-                            for _, pid in ipairs(preS) do
-                                if IsQuestDoneSafe(pid) then anyDone = true; break end
-                            end
-                            if not anyDone then
-                                local pName = GetQuestDBField(preS[1], "name") or ("#" .. tostring(preS[1]))
+                    local preG = GetQuestDBField(qid, "preQuestGroup")
+                    if type(preG) == "table" and #preG > 0 then
+                        for _, pid in ipairs(preG) do
+                            if not IsQuestDoneSafe(pid) then
+                                local pName = GetQuestDBField(pid, "name") or ("#" .. tostring(pid))
                                 reasons[#reasons + 1] = "On gorev: " .. pName
+                                break
                             end
                         end
+                    end
 
-                        local preG = GetQuestDBField(qid, "preQuestGroup")
-                        if type(preG) == "table" and #preG > 0 then
-                            for _, pid in ipairs(preG) do
-                                if not IsQuestDoneSafe(pid) then
-                                    local pName = GetQuestDBField(pid, "name") or ("#" .. tostring(pid))
-                                    reasons[#reasons + 1] = "On gorev: " .. pName
-                                    break
-                                end
-                            end
-                        end
-
-                        local qName = GetQuestDBField(qid, "name") or ("Gorev #" .. tostring(qid))
-                        if #reasons > 0 then
-                            AddPin(qid, item.x, item.y, "locked", qName, nil, table.concat(reasons, " | "))
-                        else
-                            AddPin(qid, item.x, item.y, "available", qName)
-                        end
+                    local qName = GetQuestDBField(qid, "name") or ("Gorev #" .. tostring(qid))
+                    if #reasons > 0 then
+                        AddPin(qid, item.x, item.y, "locked", qName, nil, table.concat(reasons, " | "))
+                    else
+                        AddPin(qid, item.x, item.y, "available", qName)
                     end
                 end
             end
