@@ -28,6 +28,7 @@ ns.DEFAULTS = {
     showCombatText = true,       -- Metin2 tarzi hasar yazilari (krit/normal/alinan)
     showWorldMapPins = true,     -- Dunya haritasinda (M) gorev pinleri ve yesil daireler
     showQuestLevel = true,       -- Gorev listesinde renkli [Lv] etiketi
+    questLang = "tr",            -- Gorev baslik dili: "tr" (WoWTR) veya "en" (Ingilizce)
     partySync = true,            -- Parti arkadaslariyla canli gorev ilerlemesi senkronu
     enableQuestModule = true,    -- Ana Gorev Modulu (Liste + Ok + Kart + Harita + Mob Rozeti)
     levelingMode = true,         -- Levelling gorevleri ile devam (alinmamis yuksek XP + mevcut)
@@ -465,9 +466,10 @@ function ns:DeleteProfile(profileName)
     return true
 end
 
--- WoWTR (QTR_QuestData) kuruluysa gorevin Turkce basligini dondurur; yoksa Blizzard basligini kullanir
+-- WoWTR (QTR_QuestData) kuruluysa ve dil "tr" seciliyse gorevin Turkce basligini dondurur; "en" seciliyse Ingilizce
 function ns:GetQuestTitle(questID, fallbackTitle)
-    if self:IsSafeNumber(questID) and questID > 0 then
+    local useTR = (not self.db) or (self.db.questLang ~= "en")
+    if useTR and self:IsSafeNumber(questID) and questID > 0 then
         local qtr = _G.QTR_QuestData
         if type(qtr) == "table" then
             local rec = qtr[tostring(questID)] or qtr[questID]
@@ -476,14 +478,16 @@ function ns:GetQuestTitle(questID, fallbackTitle)
             end
         end
     end
-    if self:IsSafeString(fallbackTitle) and fallbackTitle ~= "" then
-        return fallbackTitle
-    end
-    if self:IsSafeNumber(questID) then
+    if self:IsSafeNumber(questID) and questID > 0 then
         local okT, fetched = self:TrySafeC("C_QuestLog", "GetTitleForQuestID", questID)
         if okT and self:IsSafeString(fetched) and fetched ~= "" then
             return fetched
         end
+    end
+    if self:IsSafeString(fallbackTitle) and fallbackTitle ~= "" then
+        return fallbackTitle
+    end
+    if self:IsSafeNumber(questID) then
         return "Gorev #" .. tostring(questID)
     end
     return "Gorev"

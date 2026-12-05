@@ -3,9 +3,11 @@
 ## Notes: Gorev yonlendirme, yakindaki gorevler ve mesafe oku (World of Warcraft: Forever / Midnight)
 ## Author: QuestGoToZ
 ## Version: 1.4.2
+## OptionalDeps: QuestieDB
 ## SavedVariables: QuestGoToZDB
 
 Core.lua
+RoadRouter.lua
 Waypoint.lua
 LevelingAdvisor.lua
 SmartQuest.lua

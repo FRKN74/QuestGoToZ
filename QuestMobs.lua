@@ -811,14 +811,10 @@ local function UpdateBagButton(itemButton, explicitBagID)
         end
     end
 
-    if not (ns.db and ns.db.enableQuestModule == false) and IsBagSlotQuestItem(bagID, slotID) then
-        local border = GetOrCreateBagBorder(itemButton)
-        border:Show()
-    else
-        local border = bagBorders[itemButton]
-        if border then
-            border:Hide()
-        end
+    -- Cantadaki gorev esyasi turuncu kenarlik vurgusu kaldirildi; yalnizca ekipman yukseltme oku gosterilir.
+    local border = bagBorders[itemButton]
+    if border then
+        border:Hide()
     end
 
     if IsBagSlotEquipmentUpgrade(bagID, slotID) then
@@ -873,7 +869,6 @@ function QuestMobs:RefreshBagHighlights()
     end
 
     HideAllBagBorders()
-    RebuildActiveQuestItemCache()
 
     if type(_G.ContainerFrameCombinedBags) == "table" then
         pcall(ScanContainerFrame, _G.ContainerFrameCombinedBags)

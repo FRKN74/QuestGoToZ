@@ -124,18 +124,16 @@ function ns:GetQuestLocation(questID)
     return nil
 end
 
--- Aktif UserWaypoint'i temizler
+-- Aktif hedefi temizler (Blizzard harita pinlemesi kullanilmaz)
 function ns:ClearQuestWaypoint(silent)
-    ns:RunOutOfCombat("clear_waypoint", function()
-        ns:SafeC("C_Map", "ClearUserWaypoint")
-    end)
     self.activeQuestID = nil
     self.activeTarget = nil
     if not silent then
-        self:Print("Waypoint temizlendi.")
+        self:Print("Hedef rota temizlendi.")
     end
     self:FireCallback("TARGET_CHANGED", nil)
     Waypoint:RequestTrackerRefresh()
+    Waypoint:RefreshWorldMapCompletedCircles()
 end
 
 -- Goreve tiklandiginda nerede ne yapilacagini sohbete kisaca yazar
@@ -198,45 +196,23 @@ function ns:PrintQuestGuidance(loc)
     end
 end
 
--- Verilen hedef konumu (loc) icin UserWaypoint + SuperTrack ayarlar
+-- Verilen hedef konumu (loc) icin ic rota + ok + (gorev alma/teslim ise) NPC pingi ayarlar
+-- Blizzard UserWaypoint harita pinlemesi tamamen kaldirildi.
 function ns:SetQuestWaypointWithLoc(loc, silent)
     if type(loc) ~= "table" or not self:IsSafeNumber(loc.mapID)
         or not self:IsSafeNumber(loc.x) or not self:IsSafeNumber(loc.y) then
         return false
     end
 
-    -- Waypoint ve SuperTrack cagrilari savas disinda guvenle uygulanir
-    local targetLoc = loc
-    ns:RunOutOfCombat("set_waypoint", function()
-        if not targetLoc.isAvailable and not targetLoc.isTrainer and not targetLoc.isCorpse
-            and ns:IsSafeNumber(targetLoc.questID) and targetLoc.questID > 0 then
-            ns:TrySafeC("C_SuperTrack", "SetSuperTrackedQuestID", targetLoc.questID)
-        end
-
-        local okCan, canSet = ns:SafeC("C_Map", "CanSetUserWaypointOnMap", targetLoc.mapID)
-        if okCan and canSet then
-            if type(_G.UiMapPoint) == "table" and type(_G.UiMapPoint.CreateFromCoordinates) == "function" then
-                local okPt, mapPoint = pcall(_G.UiMapPoint.CreateFromCoordinates, targetLoc.mapID, targetLoc.x, targetLoc.y)
-                if okPt and mapPoint then
-                    local okSet = ns:SafeC("C_Map", "SetUserWaypoint", mapPoint)
-                    if okSet then
-                        ns:SafeC("C_SuperTrack", "SetSuperTrackedUserWaypoint", true)
-                    end
-                else
-                    ns:PrintError("uimap_point", "UiMapPoint.CreateFromCoordinates hatasi: " .. tostring(mapPoint))
-                end
-            else
-                ns:PrintError("uimap_missing", "UiMapPoint.CreateFromCoordinates bulunamadi.")
-            end
-        elseif not silent then
-            ns:Print("Bu haritada oyun ici waypoint koyulamiyor; yalnizca mesafe oku ve minimap cizgisi gosterilecek.")
-        end
-    end)
-
     self.activeQuestID = loc.questID
     self.activeTarget = loc
     if self:IsSafeNumber(loc.questID) then
         lastKnownComplete[loc.questID] = loc.isComplete and true or false
+    end
+
+    -- Gorev alma (!) veya teslim (?) NPC'si ise minimap & haritada otomatik pingle
+    if (loc.isAvailable or loc.isComplete) and type(self.PingQuestNPC) == "function" then
+        self:PingQuestNPC(loc, loc.isComplete and "turnin" or "available")
     end
 
     if not silent then
@@ -245,6 +221,7 @@ function ns:SetQuestWaypointWithLoc(loc, silent)
 
     self:FireCallback("TARGET_CHANGED", loc)
     Waypoint:RequestTrackerRefresh()
+    Waypoint:RefreshWorldMapCompletedCircles()
     return true
 end
 
@@ -273,7 +250,7 @@ function ns:ToggleQuestWaypoint(questID, fallbackLoc)
     if self.activeQuestID == questID then
         self:ClearQuestWaypoint(false)
     else
-        if fallbackLoc and (fallbackLoc.isAvailable or fallbackLoc.isTrainer) then
+        if fallbackLoc and (fallbackLoc.isAvailable or fallbackLoc.isTrainer or fallbackLoc.isService) then
             self:SetQuestWaypointWithLoc(fallbackLoc, false)
         elseif not self:SetQuestWaypoint(questID, false) and fallbackLoc then
             self:SetQuestWaypointWithLoc(fallbackLoc, false)
@@ -568,16 +545,81 @@ local worldMapHooked = false
 local function GetQuestPinKind(questID)
     local okObj, objectives = ns:TrySafeC("C_QuestLog", "GetQuestObjectives", questID)
     if okObj and type(objectives) == "table" then
+        local hasLoot, hasObject, hasKill = false, false, false
         for i = 1, #objectives do
             local obj = objectives[i]
             if type(obj) == "table" and not obj.finished then
-                if obj.type == "item" or obj.type == "object" then
-                    return "loot"
+                if obj.type == "object" or obj.type == "event" then
+                    hasObject = true
+                elseif obj.type == "item" then
+                    hasLoot = true
+                elseif obj.type == "monster" then
+                    hasKill = true
                 end
             end
         end
+        if hasLoot then return "loot" end
+        if hasObject then return "object" end
+        if hasKill then return "kill" end
     end
     return "kill"
+end
+
+-- Gruptaki oyuncularin bu goreve sahip olup olmadigini (Blizzard API + PartySync) dondurur
+local function GetWorldMapPartyOwnership(questID)
+    if not ns:IsSafeNumber(questID) or questID <= 0 then return nil end
+
+    -- 1) PartySync detayli veri varsa (ilerleme yuzdesi dahil) once onu kullan
+    if ns.PartySync and type(ns.PartySync.GetDetailedPartyStatus) == "function" then
+        if type(ns.PartySync.RequestQuestStatus) == "function" then
+            ns.PartySync:RequestQuestStatus(questID)
+        end
+        local pRows = ns.PartySync:GetDetailedPartyStatus(questID)
+        if pRows and #pRows > 0 then
+            return pRows
+        end
+    end
+
+    -- 2) Dogrudan Blizzard API ile parti uyelerinde gorev var mi kontrol et (digerlerinde addon olmasa bile calisir)
+    local okGrp, inGroup = ns:SafeGlobal("IsInGroup")
+    if not (okGrp and inGroup) then return nil end
+
+    local rows = {}
+    for i = 1, 4 do
+        local unit = "party" .. i
+        local okEx, exists = ns:SafeGlobal("UnitExists", unit)
+        if okEx and exists then
+            local okN, name = ns:SafeGlobal("UnitName", unit)
+            local safeName = (okN and ns:IsSafeString(name)) and name or unit
+            local cr, cg, cb = 0.85, 0.90, 1.0
+            local okC, _, classFile = ns:SafeGlobal("UnitClass", unit)
+            if okC and ns:IsSafeString(classFile) and _G.RAID_CLASS_COLORS and _G.RAID_CLASS_COLORS[classFile] then
+                local c = _G.RAID_CLASS_COLORS[classFile]
+                cr, cg, cb = c.r, c.g, c.b
+            end
+
+            local onQuest = false
+            local okOn, resOn = ns:TrySafeC("C_QuestLog", "IsUnitOnQuest", unit, questID)
+            if okOn and resOn == true then
+                onQuest = true
+            else
+                local okOn2, resOn2 = ns:SafeGlobal("IsUnitOnQuestByQuestID", questID, unit)
+                if okOn2 and resOn2 == true then
+                    onQuest = true
+                end
+            end
+
+            table.insert(rows, {
+                name = safeName,
+                cr = cr, cg = cg, cb = cb,
+                label = onQuest and "Bu gorevde" or "Gorev yok",
+                lr = onQuest and 0.30 or 0.58,
+                lg = onQuest and 1.00 or 0.62,
+                lb = onQuest and 0.45 or 0.68,
+            })
+        end
+    end
+    return (#rows > 0) and rows or nil
 end
 
 local function GetOrCreateWorldMapPin(index)
@@ -587,7 +629,7 @@ local function GetOrCreateWorldMapPin(index)
     end
     pin = CreateFrame("Button", nil, worldMapOverlay)
     pin:SetSize(24, 24)
-    pin:RegisterForClicks("LeftButtonUp")
+    pin:RegisterForClicks("LeftButtonUp", "RightButtonUp")
 
     -- Ic yari saydam daire dolgusu (tamamlanan yesil daire icin)
     local fill = pin:CreateTexture(nil, "BACKGROUND")
@@ -612,18 +654,23 @@ local function GetOrCreateWorldMapPin(index)
     ring2:SetTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
     pin.ring2 = ring2
 
-    -- Merkez ikon (alinabilir ! veya devam eden kilic/el)
+    -- Merkez ikon (alinabilir !, teslim ?, veya mob rozeti ile ayni saydam el/kilic)
     local icon = pin:CreateTexture(nil, "ARTWORK")
     icon:SetSize(16, 16)
     icon:SetPoint("CENTER", pin, "CENTER", 0, 0)
+    local iconMask = pin:CreateMaskTexture()
+    iconMask:SetAllPoints(icon)
+    iconMask:SetTexture("Interface\\CHARACTERFRAME\\TempPortraitAlphaMask", "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+    icon:AddMaskTexture(iconMask)
     pin.icon = icon
+    pin.iconMask = iconMask
 
-    pin:SetScript("OnClick", function(selfPin)
+    pin:SetScript("OnClick", function(selfPin, button)
         if ns:IsInCombat() or not selfPin.pinData then
             return
         end
         local d = selfPin.pinData
-        ns:ToggleQuestWaypoint(d.questID, {
+        local locData = {
             questID = d.questID,
             mapID = d.mapID,
             x = d.x,
@@ -632,7 +679,17 @@ local function GetOrCreateWorldMapPin(index)
             zoneName = ns:GetMapName(d.mapID),
             isComplete = (d.pinType == "completed"),
             isAvailable = (d.pinType == "available"),
-        })
+            isService = (d.pinType == "service"),
+        }
+        -- Sag tik: NPC konumunu haritada & minimapte dogrudan pingle
+        if button == "RightButton" then
+            if type(ns.PingQuestNPC) == "function" then
+                ns:PingQuestNPC(locData, d.pinType == "completed" and "turnin" or (d.pinType == "available" and "available" or "quest"))
+            end
+            return
+        end
+        -- Sol tik: Harita pinlemeden ic rota cizgisini (Minimap + M) ve oku bu goreve cevir
+        ns:ToggleQuestWaypoint(d.questID, locData)
     end)
 
     pin:SetScript("OnEnter", function(selfPin)
@@ -641,21 +698,41 @@ local function GetOrCreateWorldMapPin(index)
         end
         local d = selfPin.pinData
         GameTooltip:SetOwner(selfPin, "ANCHOR_RIGHT")
-        GameTooltip:SetText(d.title or ("Gorev #" .. tostring(d.questID)), 1, 0.85, 0.2)
+        if d.pinType == "service" then
+            GameTooltip:SetText(d.title or "Hizmet Noktasi", 1.0, 0.86, 0.30)
+            if d.serviceLabel then
+                GameTooltip:AddLine("Kategori: " .. d.serviceLabel, 0.55, 0.88, 1.0)
+            end
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine(string.format("Konum: %.1f, %.1f  |  Sol tik: Yol goster  |  Sag tik: Pingle", d.x * 100, d.y * 100), 0.72, 0.80, 0.90)
+            GameTooltip:Show()
+            return
+        end
+        local displayTitle = ns:GetQuestTitle(d.questID, d.title)
+        GameTooltip:SetText(displayTitle or ("Gorev #" .. tostring(d.questID)), 1, 0.85, 0.2)
         if d.isMain then
             GameTooltip:AddLine("Ana Gorev (Hikaye)", 1.0, 0.62, 0.14)
         else
             GameTooltip:AddLine("Yan Gorev", 0.78, 0.82, 0.90)
         end
         if d.pinType == "completed" then
-            GameTooltip:AddLine("Tamamlandi (Teslim NPC'si)", 0.25, 1.0, 0.40)
+            GameTooltip:AddLine("Durum: Tamamlandi (Teslim NPC'si)", 0.25, 1.0, 0.40)
         elseif d.pinType == "available" then
-            GameTooltip:AddLine("Alinabilir Gorev (!)", 0.30, 0.85, 1.0)
+            GameTooltip:AddLine("Durum: Alinabilir Gorev (!)", 0.30, 0.85, 1.0)
         else
-            GameTooltip:AddLine("Devam Eden Gorev", 1.0, 0.85, 0.25)
+            if d.kind == "loot" then
+                GameTooltip:AddLine("Tur: Toplama / Loot", 1.0, 0.84, 0.28)
+            elseif d.kind == "object" then
+                GameTooltip:AddLine("Tur: Nesne / Etkilesim", 0.35, 0.88, 1.0)
+            else
+                GameTooltip:AddLine("Tur: Mob Kesme", 1.0, 0.42, 0.35)
+            end
+            if ns:IsSafeString(d.subLabel) and d.subLabel ~= "" then
+                GameTooltip:AddLine("Hedef: " .. d.subLabel, 1.0, 0.94, 0.72)
+            end
             local okObj, objectives = ns:TrySafeC("C_QuestLog", "GetQuestObjectives", d.questID)
             if okObj and type(objectives) == "table" then
-                for i = 1, math.min(#objectives, 4) do
+                for i = 1, math.min(#objectives, 5) do
                     local obj = objectives[i]
                     if type(obj) == "table" and ns:IsSafeString(obj.text) and obj.text ~= "" then
                         if obj.finished then
@@ -667,18 +744,20 @@ local function GetOrCreateWorldMapPin(index)
                 end
             end
         end
-        -- Parti ilerlemesi varsa goster
-        if ns.PartySync and d.questID and d.questID > 0 then
-            local pp = ns.PartySync:GetPartyProgress(d.questID)
-            if pp then
-                local parts = {}
-                for i = 1, #pp do
-                    table.insert(parts, pp[i].name .. ": " .. pp[i].text)
-                end
-                GameTooltip:AddLine("Parti: " .. table.concat(parts, ", "), 0.55, 0.82, 1.0, true)
+
+        -- Grupta kimlerin bu goreve sahip oldugunu goster
+        local pRows = GetWorldMapPartyOwnership(d.questID)
+        if pRows and #pRows > 0 then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Grupta Kimlerde Var:", 0.55, 0.86, 1.0)
+            for i = 1, #pRows do
+                local pr = pRows[i]
+                GameTooltip:AddDoubleLine("  " .. pr.name, pr.label, pr.cr, pr.cg, pr.cb, pr.lr, pr.lg, pr.lb)
             end
         end
-        GameTooltip:AddLine(string.format("Konum: %.1f, %.1f  |  Tikla: Yonlendir", d.x * 100, d.y * 100), 0.72, 0.80, 0.90)
+
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine(string.format("Konum: %.1f, %.1f  |  Sol tik: Yol goster  |  Sag tik: NPC Pingle", d.x * 100, d.y * 100), 0.72, 0.80, 0.90)
         GameTooltip:Show()
     end)
 
@@ -691,66 +770,367 @@ local function GetOrCreateWorldMapPin(index)
     return pin
 end
 
-function Waypoint:RefreshWorldMapCompletedCircles()
-    if ns:IsInCombat() then
-        ns:RunOutOfCombat("refresh_worldmap_pins", function()
-            Waypoint:RefreshWorldMapCompletedCircles()
-        end)
-        return
-    end
-    if not WorldMapFrame or not WorldMapFrame:IsShown() then
-        return
-    end
-    local db = ns.db or ns.DEFAULTS
-    if db.enableQuestModule == false or not db.showWorldMapPins then
-        for i = 1, #worldMapPins do
-            worldMapPins[i]:Hide()
+-- =====================================================================
+-- Bagimsiz QuestieDB (LibQuestieDB / QuestDB / NpcDB / ItemDB / ObjectDB)
+-- Questie ana addonu KAPALI olsa bile sadece QuestieDB acikken calisir!
+-- =====================================================================
+local uiMapToAreaCache = nil
+local FALLBACK_UIMAP_TO_AREA = {
+    [1429] = 12,   [37] = 12,   -- Elwynn Forest
+    [1436] = 40,   [52] = 40,   -- Westfall
+    [1433] = 44,   [49] = 44,   -- Redridge Mountains
+    [1431] = 10,   [47] = 10,   -- Duskwood
+    [1426] = 1,    [27] = 1,    -- Dun Morogh
+    [1432] = 38,   [48] = 38,   -- Loch Modan
+    [1437] = 11,   [56] = 11,   -- Wetlands
+    [1417] = 45,   [14] = 45,   -- Arathi Highlands
+    [1424] = 267,  [25] = 267,  -- Hillsbrad Foothills
+    [1434] = 33,   [50] = 33,   -- Stranglethorn Vale
+    [1420] = 85,   [18] = 85,   -- Tirisfal Glades
+    [1421] = 130,  [21] = 130,  -- Silverpine Forest
+    [1411] = 14,   [1]  = 14,   -- Durotar
+    [1412] = 215,  [7]  = 215,  -- Mulgore
+    [1413] = 17,   [10] = 17,   -- The Barrens
+    [1438] = 141,  [57] = 141,  -- Teldrassil
+    [1439] = 148,  [62] = 148,  -- Darkshore
+    [1440] = 331,  [63] = 331,  -- Ashenvale
+    [1446] = 440,  [71] = 440,  -- Tanaris
+    [1453] = 1519, [84] = 1519, -- Stormwind City
+    [1455] = 1537, [87] = 1537, -- Ironforge
+    [1454] = 1637, [85] = 1637, -- Orgrimmar
+    [1457] = 1657, [89] = 1657, -- Darnassus
+    [1456] = 1638, [88] = 1638, -- Thunder Bluff
+    [1458] = 1497, [90] = 1497, -- Undercity
+}
+
+local function GetAreaIDForUiMap(uiMapID)
+    if not ns:IsSafeNumber(uiMapID) then return nil end
+    if not uiMapToAreaCache then
+        uiMapToAreaCache = {}
+        local lib = _G.LibQuestieDB
+        if type(lib) == "table" and type(lib.Support) == "table" and type(lib.Support.Get) == "function" then
+            local okZ, zdb = pcall(lib.Support.Get, "ZoneDB")
+            if okZ and type(zdb) == "table" and type(zdb.private) == "table" and type(zdb.private.areaIdToUiMapId) == "table" then
+                for areaID, uID in pairs(zdb.private.areaIdToUiMapId) do
+                    if ns:IsSafeNumber(uID) and not uiMapToAreaCache[uID] then
+                        uiMapToAreaCache[uID] = areaID
+                    end
+                end
+            end
         end
-        return
     end
-    if type(WorldMapFrame.GetCanvas) ~= "function" or type(WorldMapFrame.GetMapID) ~= "function" then
-        return
+    return uiMapToAreaCache[uiMapID] or FALLBACK_UIMAP_TO_AREA[uiMapID]
+end
+
+local function EmitQuestieDBSpawnsForQuest(qid, mapID, isComplete, questTitle, AddPin)
+    local qdb = _G.QuestDB
+    local ndb = _G.NpcDB
+    local odb = _G.ObjectDB
+    local idb = _G.ItemDB
+    if type(qdb) ~= "table" or type(qdb.Get) ~= "function" then
+        return 0
     end
 
-    local canvas = WorldMapFrame:GetCanvas()
-    local mapID = WorldMapFrame:GetMapID()
-    if not canvas or not ns:IsSafeNumber(mapID) then
-        return
+    local areaID = GetAreaIDForUiMap(mapID)
+    if not areaID then return 0 end
+
+    local emitted = 0
+    local maxPerQuest = 48
+    local questTint = (qid % 5) + 1
+
+    local function EmitCoordList(spawnsTbl, pinType, pinKind, subName)
+        if type(spawnsTbl) ~= "table" then return end
+        local coords = spawnsTbl[areaID]
+        if type(coords) ~= "table" or #coords == 0 then return end
+        local step = (#coords > 36) and math.max(1, math.floor(#coords / 32)) or 1
+        for ci = 1, #coords, step do
+            if emitted >= maxPerQuest then break end
+            local pt = coords[ci]
+            if type(pt) == "table" and ns:IsSafeNumber(pt[1]) and ns:IsSafeNumber(pt[2]) then
+                local sx, sy = pt[1], pt[2]
+                if sx > 0 and sy > 0 then
+                    AddPin(qid, sx / 100, sy / 100, pinType, questTitle, pinKind, subName, questTint)
+                    emitted = emitted + 1
+                end
+            end
+        end
     end
 
-    if not worldMapOverlay then
-        worldMapOverlay = CreateFrame("Frame", "QuestGoToZWorldMapOverlay", canvas)
-        worldMapOverlay:SetAllPoints(canvas)
-        worldMapOverlay:SetFrameLevel((canvas:GetFrameLevel() or 1) + 25)
-        worldMapOverlay:EnableMouse(false)
-    elseif worldMapOverlay:GetParent() ~= canvas then
-        worldMapOverlay:SetParent(canvas)
-        worldMapOverlay:SetAllPoints(canvas)
-        worldMapOverlay:SetFrameLevel((canvas:GetFrameLevel() or 1) + 25)
+    -- 1) Tamamlanmis gorev: Teslim NPC / Objesini (finishedBy) goster
+    if isComplete then
+        local okF, fin = pcall(qdb.Get, qid, "finishedBy")
+        if okF and type(fin) == "table" then
+            if type(fin[1]) == "table" and type(ndb) == "table" then
+                for _, npcID in ipairs(fin[1]) do
+                    local okS, sp = pcall(ndb.Get, npcID, "spawns")
+                    local okN, nm = pcall(ndb.Get, npcID, "name")
+                    if okS then EmitCoordList(sp, "completed", nil, (okN and ns:IsSafeString(nm)) and nm or nil) end
+                end
+            end
+            if type(fin[2]) == "table" and type(odb) == "table" then
+                for _, objID in ipairs(fin[2]) do
+                    local okS, sp = pcall(odb.Get, objID, "spawns")
+                    local okN, nm = pcall(odb.Get, objID, "name")
+                    if okS then EmitCoordList(sp, "completed", nil, (okN and ns:IsSafeString(nm)) and nm or nil) end
+                end
+            end
+        end
+        return emitted
     end
 
-    local cw = canvas:GetWidth() or 0
-    local ch = canvas:GetHeight() or 0
-    if cw <= 0 or ch <= 0 then
-        return
+    -- 2) Aktif gorev: objectives = { [1]=creatures, [2]=objects, [3]=items }
+    local okO, objs = pcall(qdb.Get, qid, "objectives")
+    if not (okO and type(objs) == "table") then
+        return 0
     end
 
-    local seen = {}
+    -- Mob kesme hedefleri (objectives[1])
+    if type(objs[1]) == "table" and type(ndb) == "table" then
+        for _, cObj in ipairs(objs[1]) do
+            if emitted >= maxPerQuest then break end
+            local npcID = type(cObj) == "table" and cObj[1] or nil
+            if ns:IsSafeNumber(npcID) then
+                local okS, sp = pcall(ndb.Get, npcID, "spawns")
+                local okN, nm = pcall(ndb.Get, npcID, "name")
+                if okS then EmitCoordList(sp, "active", "kill", (okN and ns:IsSafeString(nm)) and nm or (type(cObj) == "table" and cObj[2] or nil)) end
+            end
+        end
+    end
+
+    -- Nesne/etkilesim hedefleri (objectives[2])
+    if type(objs[2]) == "table" and type(odb) == "table" then
+        for _, oObj in ipairs(objs[2]) do
+            if emitted >= maxPerQuest then break end
+            local objID = type(oObj) == "table" and oObj[1] or nil
+            if ns:IsSafeNumber(objID) then
+                local okS, sp = pcall(odb.Get, objID, "spawns")
+                local okN, nm = pcall(odb.Get, objID, "name")
+                if okS then EmitCoordList(sp, "active", "object", (okN and ns:IsSafeString(nm)) and nm or (type(oObj) == "table" and oObj[2] or nil)) end
+            end
+        end
+    end
+
+    -- Esya / Toplama hedefleri (objectives[3]) -> npcDrops + objectDrops
+    if type(objs[3]) == "table" and type(idb) == "table" then
+        for _, iObj in ipairs(objs[3]) do
+            if emitted >= maxPerQuest then break end
+            local itemID = type(iObj) == "table" and iObj[1] or nil
+            if ns:IsSafeNumber(itemID) then
+                local okIN, iNm = pcall(idb.Get, itemID, "name")
+                local itemLabel = (okIN and ns:IsSafeString(iNm)) and iNm or (type(iObj) == "table" and iObj[2] or "Loot")
+                local okND, npcDrops = pcall(idb.Get, itemID, "npcDrops")
+                if okND and type(npcDrops) == "table" and type(ndb) == "table" then
+                    for ni = 1, math.min(#npcDrops, 10) do
+                        if emitted >= maxPerQuest then break end
+                        local okS, sp = pcall(ndb.Get, npcDrops[ni], "spawns")
+                        local okN, nm = pcall(ndb.Get, npcDrops[ni], "name")
+                        local sub = (okN and ns:IsSafeString(nm)) and (nm .. " (" .. itemLabel .. ")") or itemLabel
+                        if okS then EmitCoordList(sp, "active", "loot", sub) end
+                    end
+                end
+                local okOD, objDrops = pcall(idb.Get, itemID, "objectDrops")
+                if okOD and type(objDrops) == "table" and type(odb) == "table" then
+                    for oi = 1, math.min(#objDrops, 8) do
+                        if emitted >= maxPerQuest then break end
+                        local okS, sp = pcall(odb.Get, objDrops[oi], "spawns")
+                        local okN, nm = pcall(odb.Get, objDrops[oi], "name")
+                        local sub = (okN and ns:IsSafeString(nm)) and nm or itemLabel
+                        if okS then EmitCoordList(sp, "active", "object", sub) end
+                    end
+                end
+            end
+        end
+    end
+
+    return emitted
+end
+
+-- =====================================================================
+-- Yakindaki Yuksek XP'li Alinabilir Gorevler ("Bu gorevi al!")
+-- =====================================================================
+local zoneQuestListCache = {}
+local questXPDbCache = false
+
+local function GetQuestXPFromDB(qid, questLevel)
+    if questXPDbCache == false then
+        questXPDbCache = nil
+        local lib = _G.LibQuestieDB
+        if type(lib) == "table" and type(lib.Support) == "table" and type(lib.Support.Get) == "function" then
+            local okX, qxp = pcall(lib.Support.Get, "QuestXP")
+            if okX and type(qxp) == "table" and type(qxp.db) == "table" then
+                questXPDbCache = qxp.db
+            end
+        end
+    end
+    if questXPDbCache and questXPDbCache[qid] then
+        local v = questXPDbCache[qid]
+        if ns:IsSafeNumber(v) and v > 0 then return v end
+        if type(v) == "table" then
+            if ns:IsSafeNumber(v[2]) and v[2] > 0 then return v[2] end
+            if ns:IsSafeNumber(v.xp) and v.xp > 0 then return v.xp end
+        end
+    end
+    -- Yedek: Classic seviye bazli tahmini gorev XP'si
+    local lv = (ns:IsSafeNumber(questLevel) and questLevel > 0) and questLevel or 1
+    return math.floor(40 + lv * 55 + (lv * lv) * 1.6)
+end
+
+local function BuildZoneQuestCache(areaID)
+    if zoneQuestListCache[areaID] ~= nil then
+        return zoneQuestListCache[areaID]
+    end
+    local list = {}
+    local qdb = _G.QuestDB
+    local ndb = _G.NpcDB
+    if type(qdb) == "table" and type(qdb.GetAllIds) == "function" and type(ndb) == "table" then
+        local okIds, allIds = pcall(qdb.GetAllIds)
+        if okIds and type(allIds) == "table" then
+            for _, qid in ipairs(allIds) do
+                local okZ, zos = pcall(qdb.Get, qid, "zoneOrSort")
+                if okZ and zos == areaID then
+                    local okSt, startedBy = pcall(qdb.Get, qid, "startedBy")
+                    if okSt and type(startedBy) == "table" and type(startedBy[1]) == "table" and #startedBy[1] > 0 then
+                        local npcID = startedBy[1][1]
+                        local okSp, sp = pcall(ndb.Get, npcID, "spawns")
+                        local coords = (okSp and type(sp) == "table") and sp[areaID] or nil
+                        if type(coords) == "table" and type(coords[1]) == "table"
+                            and ns:IsSafeNumber(coords[1][1]) and ns:IsSafeNumber(coords[1][2]) then
+                            local okN, qName = pcall(qdb.Get, qid, "name")
+                            local okRL, reqLvl = pcall(qdb.Get, qid, "requiredLevel")
+                            local okQL, qLvl = pcall(qdb.Get, qid, "questLevel")
+                            local okRR, reqRaces = pcall(qdb.Get, qid, "requiredRaces")
+                            local okPreS, preSingle = pcall(qdb.Get, qid, "preQuestSingle")
+                            local okPreG, preGroup = pcall(qdb.Get, qid, "preQuestGroup")
+                            local okNpcN, npcName = pcall(ndb.Get, npcID, "name")
+                            table.insert(list, {
+                                questID = qid,
+                                name = (okN and ns:IsSafeString(qName)) and qName or nil,
+                                reqLvl = (okRL and ns:IsSafeNumber(reqLvl)) and reqLvl or 1,
+                                questLevel = (okQL and ns:IsSafeNumber(qLvl)) and qLvl or 1,
+                                reqRaces = (okRR and ns:IsSafeNumber(reqRaces)) and reqRaces or 0,
+                                preSingle = (okPreS and type(preSingle) == "table") and preSingle or nil,
+                                preGroup = (okPreG and type(preGroup) == "table") and preGroup or nil,
+                                npcName = (okNpcN and ns:IsSafeString(npcName)) and npcName or nil,
+                                x = coords[1][1] / 100,
+                                y = coords[1][2] / 100,
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+    zoneQuestListCache[areaID] = list
+    return list
+end
+
+function ns:GetNearbyHighXPQuests(playerMapID, px, py, mapWidth, mapHeight, maxDistMeters)
+    local out = {}
+    if not (self:IsSafeNumber(playerMapID) and self:IsSafeNumber(px) and self:IsSafeNumber(py)
+        and self:IsSafeNumber(mapWidth) and self:IsSafeNumber(mapHeight) and mapWidth > 0 and mapHeight > 0) then
+        return out
+    end
+
+    local areaID = GetAreaIDForUiMap(playerMapID)
+    if not areaID then return out end
+
+    local zoneQuests = BuildZoneQuestCache(areaID)
+    if not zoneQuests or #zoneQuests == 0 then return out end
+
+    local okLv, pLvl = self:SafeGlobal("UnitLevel", "player")
+    local playerLvl = (okLv and self:IsSafeNumber(pLvl) and pLvl > 0) and pLvl or 1
+    local okFac, faction = self:SafeGlobal("UnitFactionGroup", "player")
+    local facMask = nil
+    local lib = _G.LibQuestieDB
+    if okFac and type(lib) == "table" and type(lib.Enum) == "table" and type(lib.Enum.factionRaceMasks) == "table" then
+        facMask = lib.Enum.factionRaceMasks[faction]
+    end
+
+    local maxD = maxDistMeters or 260
+    local minGoodXP = math.floor((40 + playerLvl * 55 + (playerLvl * playerLvl) * 1.6) * 0.70)
+
+    for i = 1, #zoneQuests do
+        local q = zoneQuests[i]
+        local qid = q.questID
+        -- Seviye ve fraksiyon uygunlugu
+        local okLevel = (q.reqLvl <= playerLvl) and (q.questLevel >= math.max(1, playerLvl - 6)) and (q.questLevel <= playerLvl + 5)
+        local okFaction = true
+        if facMask and q.reqRaces and q.reqRaces > 0 and type(_G.bit) == "table" and type(_G.bit.band) == "function" then
+            okFaction = (_G.bit.band(q.reqRaces, facMask) ~= 0)
+        end
+
+        if okLevel and okFaction then
+            local okDone, isDone = self:TrySafeC("C_QuestLog", "IsQuestFlaggedCompleted", qid)
+            local okOn, isOn = self:TrySafeC("C_QuestLog", "IsOnQuest", qid)
+            if not (okDone and isDone == true) and not (okOn and isOn == true) then
+                -- On gorev (preQuest) kontrolu
+                local preOK = true
+                if q.preSingle and #q.preSingle > 0 then
+                    preOK = false
+                    for _, pq in ipairs(q.preSingle) do
+                        local okP, pDone = self:TrySafeC("C_QuestLog", "IsQuestFlaggedCompleted", pq)
+                        if okP and pDone == true then preOK = true; break end
+                    end
+                end
+                if preOK and q.preGroup and #q.preGroup > 0 then
+                    for _, pq in ipairs(q.preGroup) do
+                        local okP, pDone = self:TrySafeC("C_QuestLog", "IsQuestFlaggedCompleted", pq)
+                        if not (okP and pDone == true) then preOK = false; break end
+                    end
+                end
+
+                if preOK then
+                    local dist = self:ComputeDistanceAndAngle(px, py, q.x, q.y, mapWidth, mapHeight)
+                    if dist and dist <= maxD then
+                        local xp = GetQuestXPFromDB(qid, q.questLevel)
+                        if xp >= minGoodXP then
+                            table.insert(out, {
+                                questID = qid,
+                                title = self:GetQuestTitle(qid, q.name),
+                                questLevel = q.questLevel,
+                                xp = xp,
+                                dist = dist,
+                                npcName = q.npcName,
+                                mapID = playerMapID,
+                                x = q.x,
+                                y = q.y,
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    table.sort(out, function(a, b)
+        if a.xp ~= b.xp then return a.xp > b.xp end
+        return a.dist < b.dist
+    end)
+
+    return out
+end
+
+-- Verilen haritadaki tum Questie tarzi gorev noktalarini toplar (World Map + Minimap ortak)
+function Waypoint:CollectMapQuestPoints(mapID)
     local points = {}
+    if not ns:IsSafeNumber(mapID) then
+        return points
+    end
+    local seen = {}
 
-    local function AddPin(questID, x, y, pinType, explicitTitle)
-        if not ns:IsSafeNumber(questID) or seen[questID] then
+    local function AddPin(questID, x, y, pinType, explicitTitle, explicitKind, explicitSub, tintIdx)
+        if not ns:IsSafeNumber(questID) then
             return
         end
         if not ns:IsSafeNumber(x) or not ns:IsSafeNumber(y) or (x <= 0 and y <= 0) then
             return
         end
-        seen[questID] = true
-        local title = explicitTitle
-        if not ns:IsSafeString(title) or title == "" then
-            local okT, fetched = ns:TrySafeC("C_QuestLog", "GetTitleForQuestID", questID)
-            title = (okT and ns:IsSafeString(fetched) and fetched ~= "") and fetched or ("Gorev #" .. tostring(questID))
+        local spotKey = string.format("%d:%d:%d", questID, math.floor(x * 65), math.floor(y * 65))
+        if seen[spotKey] then
+            return
         end
+        seen[spotKey] = true
+        local title = ns:GetQuestTitle(questID, explicitTitle)
         table.insert(points, {
             questID = questID,
             mapID = mapID,
@@ -759,6 +1139,9 @@ function Waypoint:RefreshWorldMapCompletedCircles()
             pinType = pinType,
             title = title,
             isMain = ns:IsMainQuest(questID, nil, mapID),
+            kind = explicitKind or ((pinType == "active") and GetQuestPinKind(questID) or nil),
+            subLabel = explicitSub,
+            tintIdx = tintIdx,
         })
     end
 
@@ -781,23 +1164,116 @@ function Waypoint:RefreshWorldMapCompletedCircles()
         end
     end
 
-    -- 2) Gunlukteki tamamlanmis gorevler (POI'de cikmadiysa)
+    -- 2) Gunlukteki TUM aktif ve tamamlanmis gorevler (C_QuestLog.GetQuestsOnMap dondurmese bile haritada goster!)
     local okNum, numEntries = ns:TrySafeC("C_QuestLog", "GetNumQuestLogEntries")
     if okNum and ns:IsSafeNumber(numEntries) then
+        local okPM, playerMapID = ns:TrySafeC("C_Map", "GetBestMapForUnit", "player")
         for idx = 1, numEntries do
             local okInfo, info = ns:TrySafeC("C_QuestLog", "GetInfo", idx)
             if okInfo and type(info) == "table" and not info.isHeader and not info.isHidden and ns:IsSafeNumber(info.questID) then
                 local qid = info.questID
-                if not seen[qid] then
-                    local okComp, isComp = ns:TrySafeC("C_QuestLog", "IsComplete", qid)
-                    if okComp and isComp == true then
-                        local okFor, fx, fy = ns:TrySafeC("C_QuestLog", "GetNextWaypointForMap", qid, mapID)
-                        if okFor and ns:IsSafeNumber(fx) and ns:IsSafeNumber(fy) and (fx > 0 or fy > 0) then
-                            AddPin(qid, fx, fy, "completed", info.title)
-                        else
-                            local okNext, qMapID, nx, ny = ns:TrySafeC("C_QuestLog", "GetNextWaypoint", qid)
-                            if okNext and qMapID == mapID then
-                                AddPin(qid, nx, ny, "completed", info.title)
+                local okComp, isComp = ns:TrySafeC("C_QuestLog", "IsComplete", qid)
+                local pType = (okComp and isComp == true) and "completed" or "active"
+
+                local addedForQuest = false
+                -- 2a) C_QuestLog.GetNextWaypointForMap(qid, mapID)
+                local okFor, fx, fy = ns:TrySafeC("C_QuestLog", "GetNextWaypointForMap", qid, mapID)
+                if okFor and ns:IsSafeNumber(fx) and ns:IsSafeNumber(fy) and (fx > 0 or fy > 0) then
+                    AddPin(qid, fx, fy, pType, info.title)
+                    addedForQuest = true
+                end
+
+                -- 2b) C_QuestLog.GetNextWaypoint(qid)
+                if not addedForQuest then
+                    local okNext, qMapID, nx, ny = ns:TrySafeC("C_QuestLog", "GetNextWaypoint", qid)
+                    if okNext and qMapID == mapID and ns:IsSafeNumber(nx) and ns:IsSafeNumber(ny) and (nx > 0 or ny > 0) then
+                        AddPin(qid, nx, ny, pType, info.title)
+                        addedForQuest = true
+                    end
+                end
+
+                -- 2c) QuestPOIGetIconInfo yedegi (mevcut haritada)
+                if not addedForQuest and okPM and playerMapID == mapID and type(_G.QuestPOIGetIconInfo) == "function" then
+                    local okPoi, _, pxPoi, pyPoi = pcall(_G.QuestPOIGetIconInfo, qid)
+                    if okPoi and ns:IsSafeNumber(pxPoi) and ns:IsSafeNumber(pyPoi) and (pxPoi > 0 or pyPoi > 0) then
+                        AddPin(qid, pxPoi, pyPoi, pType, info.title)
+                        addedForQuest = true
+                    end
+                end
+
+                -- 2d) Dogrudan QuestieDB (QuestDB/NpcDB/ItemDB/ObjectDB) ile mob/toplama/teslim spawnlarini ciz
+                local qdbEmitted = EmitQuestieDBSpawnsForQuest(qid, mapID, (pType == "completed"), info.title, AddPin)
+                if qdbEmitted > 0 then
+                    addedForQuest = true
+                end
+
+                -- 2e) Eger Questie ana addonu da aciksa ve QuestieDB bos donduyse yedek olarak QuestieLoader'i dene
+                if qdbEmitted == 0 and pType == "active" and type(_G.QuestieLoader) == "table" and type(_G.QuestieLoader.ImportModule) == "function" then
+                    local okQDB, qdb = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieDB")
+                    local okZD, zdb = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "ZoneDB")
+                    if okQDB and type(qdb) == "table" and type(qdb.GetQuest) == "function" then
+                        local areaID = nil
+                        if okZD and type(zdb) == "table" and type(zdb.GetAreaIdByUiMapId) == "function" then
+                            local okA, aID = pcall(zdb.GetAreaIdByUiMapId, zdb, mapID)
+                            if okA and ns:IsSafeNumber(aID) then areaID = aID end
+                        end
+                        local okQ, qObj = pcall(qdb.GetQuest, qid)
+                        if okQ and type(qObj) == "table" and areaID and type(qObj.ObjectiveData) == "table" then
+                            local spawnAdded = 0
+                            local maxPerQuest = 48
+                            local questTint = (qid % 5) + 1
+
+                            local function EmitSpawns(spawnsTbl, pinKind, subName)
+                                if type(spawnsTbl) ~= "table" then return end
+                                local coords = spawnsTbl[areaID]
+                                if type(coords) ~= "table" or #coords == 0 then return end
+                                local step = (#coords > 36) and math.max(1, math.floor(#coords / 32)) or 1
+                                for ci = 1, #coords, step do
+                                    if spawnAdded >= maxPerQuest then break end
+                                    local pt = coords[ci]
+                                    if type(pt) == "table" and ns:IsSafeNumber(pt[1]) and ns:IsSafeNumber(pt[2]) then
+                                        AddPin(qid, pt[1] / 100, pt[2] / 100, "active", info.title, pinKind, subName, questTint)
+                                        spawnAdded = spawnAdded + 1
+                                    end
+                                end
+                            end
+
+                            for _, oData in ipairs(qObj.ObjectiveData) do
+                                if spawnAdded >= maxPerQuest then break end
+                                if type(oData) == "table" and ns:IsSafeNumber(oData.Id) then
+                                    if oData.Type == "monster" and type(qdb.QueryNPCSingle) == "function" then
+                                        local okSp, sp = pcall(qdb.QueryNPCSingle, oData.Id, "spawns")
+                                        local okNm, nm = pcall(qdb.QueryNPCSingle, oData.Id, "name")
+                                        if okSp then EmitSpawns(sp, "kill", (okNm and ns:IsSafeString(nm)) and nm or oData.Text) end
+                                    elseif oData.Type == "object" and type(qdb.QueryObjectSingle) == "function" then
+                                        local okSp, sp = pcall(qdb.QueryObjectSingle, oData.Id, "spawns")
+                                        local okNm, nm = pcall(qdb.QueryObjectSingle, oData.Id, "name")
+                                        if okSp then EmitSpawns(sp, "object", (okNm and ns:IsSafeString(nm)) and nm or oData.Text) end
+                                    elseif oData.Type == "item" and type(qdb.QueryItemSingle) == "function" then
+                                        local okINm, iNm = pcall(qdb.QueryItemSingle, oData.Id, "name")
+                                        local itemLabel = (okINm and ns:IsSafeString(iNm)) and iNm or oData.Text
+                                        local okND, npcDrops = pcall(qdb.QueryItemSingle, oData.Id, "npcDrops")
+                                        if okND and type(npcDrops) == "table" and type(qdb.QueryNPCSingle) == "function" then
+                                            for ni = 1, math.min(#npcDrops, 10) do
+                                                if spawnAdded >= maxPerQuest then break end
+                                                local okSp, sp = pcall(qdb.QueryNPCSingle, npcDrops[ni], "spawns")
+                                                local okNm, nm = pcall(qdb.QueryNPCSingle, npcDrops[ni], "name")
+                                                local sub = (okNm and ns:IsSafeString(nm)) and (nm .. " (" .. (itemLabel or "Loot") .. ")") or itemLabel
+                                                if okSp then EmitSpawns(sp, "loot", sub) end
+                                            end
+                                        end
+                                        local okOD, objDrops = pcall(qdb.QueryItemSingle, oData.Id, "objectDrops")
+                                        if okOD and type(objDrops) == "table" and type(qdb.QueryObjectSingle) == "function" then
+                                            for oi = 1, math.min(#objDrops, 8) do
+                                                if spawnAdded >= maxPerQuest then break end
+                                                local okSp, sp = pcall(qdb.QueryObjectSingle, objDrops[oi], "spawns")
+                                                local okNm, nm = pcall(qdb.QueryObjectSingle, objDrops[oi], "name")
+                                                local sub = (okNm and ns:IsSafeString(nm)) and nm or itemLabel
+                                                if okSp then EmitSpawns(sp, "object", sub) end
+                                            end
+                                        end
+                                    end
+                                end
                             end
                         end
                     end
@@ -821,53 +1297,561 @@ function Waypoint:RefreshWorldMapCompletedCircles()
         end
     end
 
+    return points
+end
+
+-- =====================================================================
+-- M Haritasi Sol Ust Filtre Ikonu + Sehir / Hizmet / Meslek Noktalari
+-- =====================================================================
+local MAP_FILTER_DEFS = {
+    { key = "quests_active",    label = "Aktif Gorevler",            def = true,  icon = "Interface\\GossipFrame\\BattleMasterGossipIcon", color = {1.0, 0.45, 0.35} },
+    { key = "quests_completed", label = "Tamamlanan / Teslim (?)",   def = true,  icon = "Interface\\GossipFrame\\ActiveQuestIcon",        color = {0.25, 1.0, 0.45} },
+    { key = "quests_available", label = "Alinabilir Gorevler (!)",   def = true,  icon = "Interface\\GossipFrame\\AvailableQuestIcon",     color = {1.0, 0.85, 0.20} },
+    { key = "service_ah",       label = "Muzayede Evi (AH)",         def = true,  icon = "Interface\\Minimap\\Tracking\\Auctioneer",       color = {1.0, 0.84, 0.25} },
+    { key = "service_bank",     label = "Banka",                     def = true,  icon = "Interface\\Minimap\\Tracking\\Banker",           color = {0.95, 0.78, 0.30} },
+    { key = "service_flight",   label = "Ucus Noktasi (Flight)",     def = true,  icon = "Interface\\Minimap\\Tracking\\FlightMaster",     color = {0.35, 0.88, 1.0} },
+    { key = "service_repair",   label = "Tamirci / Satici",          def = false, icon = "Interface\\Minimap\\Tracking\\Repair",           color = {0.95, 0.65, 0.30} },
+    { key = "service_inn",      label = "Hanci (Innkeeper)",         def = false, icon = "Interface\\Minimap\\Tracking\\Innkeeper",        color = {0.55, 0.95, 0.65} },
+    { key = "service_trainer",  label = "Sinif Egitmeni",            def = false, icon = "Interface\\Minimap\\Tracking\\Class",            color = {0.85, 0.55, 1.0} },
+    { key = "prof_mining",      label = "Mining (Madencilik)",       def = false, icon = "Interface\\Icons\\Trade_Mining",                 color = {0.82, 0.72, 0.55} },
+    { key = "prof_blacksmith",  label = "Blacksmithing (Demircilik)",def = false, icon = "Interface\\Icons\\Trade_BlackSmithing",          color = {1.0, 0.55, 0.25} },
+    { key = "prof_herb",        label = "Herbalism / Alchemy",       def = false, icon = "Interface\\Icons\\Trade_Herbalism",              color = {0.35, 0.95, 0.45} },
+    { key = "prof_craft",       label = "Eng / Tailor / LW / Ench",  def = false, icon = "Interface\\Icons\\Trade_Engineering",            color = {0.45, 0.80, 1.0} },
+}
+
+local FILTER_DEF_BY_KEY = {}
+for i = 1, #MAP_FILTER_DEFS do
+    FILTER_DEF_BY_KEY[MAP_FILTER_DEFS[i].key] = MAP_FILTER_DEFS[i]
+end
+
+local function GetMapFilters()
+    if type(_G.QuestGoToZDB) ~= "table" then
+        local tmp = {}
+        for i = 1, #MAP_FILTER_DEFS do tmp[MAP_FILTER_DEFS[i].key] = MAP_FILTER_DEFS[i].def end
+        return tmp
+    end
+    _G.QuestGoToZDB.mapFilters = _G.QuestGoToZDB.mapFilters or {}
+    local mf = _G.QuestGoToZDB.mapFilters
+    for i = 1, #MAP_FILTER_DEFS do
+        local d = MAP_FILTER_DEFS[i]
+        if mf[d.key] == nil then mf[d.key] = d.def end
+    end
+    return mf
+end
+
+-- Sehir ve bolge hizmet / meslek noktalari (bolge adiyla eslesir -> Forever/Classic/Retail tam uyumlu)
+local ZONE_SERVICE_NODES = {
+    ["stormwind city"] = {
+        { cat = "service_ah",      x = 0.610, y = 0.710, title = "Muzayede Evi (Trade District)" },
+        { cat = "service_ah",      x = 0.625, y = 0.355, title = "Muzayede Evi (Dwarven District)" },
+        { cat = "service_bank",    x = 0.630, y = 0.735, title = "Stormwind Bankasi (Trade)" },
+        { cat = "service_bank",    x = 0.640, y = 0.380, title = "Stormwind Bankasi (Dwarven)" },
+        { cat = "service_flight",  x = 0.708, y = 0.726, title = "Gryphon Master (Ucus Noktasi)" },
+        { cat = "service_inn",     x = 0.605, y = 0.750, title = "The Gilded Rose (Hanci)" },
+        { cat = "service_repair",  x = 0.635, y = 0.370, title = "Tamirci / Demirci (Dwarven)" },
+        { cat = "prof_mining",     x = 0.592, y = 0.378, title = "Mining Trainer & Ocak (Gelman Stonehand)" },
+        { cat = "prof_blacksmith", x = 0.635, y = 0.372, title = "Blacksmithing Trainer & Ors (Therum Deepforge)" },
+        { cat = "prof_herb",       x = 0.545, y = 0.840, title = "Herbalism & Alchemy (Mage Quarter)" },
+        { cat = "prof_craft",      x = 0.615, y = 0.320, title = "Engineering Trainer (Dwarven District)" },
+        { cat = "prof_craft",      x = 0.525, y = 0.765, title = "Tailoring & Enchanting (Mage Quarter)" },
+        { cat = "service_trainer", x = 0.785, y = 0.695, title = "Warrior / Rogue / Hunter Egitmenleri (Old Town)" },
+        { cat = "service_trainer", x = 0.505, y = 0.455, title = "Paladin / Priest Egitmenleri (Cathedral)" },
+        { cat = "service_trainer", x = 0.495, y = 0.865, title = "Mage / Warlock Egitmenleri (Mage Quarter)" },
+    },
+    ["ironforge"] = {
+        { cat = "service_ah",      x = 0.258, y = 0.715, title = "Ironforge Muzayede Evi" },
+        { cat = "service_bank",    x = 0.355, y = 0.605, title = "Ironforge Bankasi" },
+        { cat = "service_flight",  x = 0.556, y = 0.478, title = "Gryphon Master (Great Forge)" },
+        { cat = "service_inn",     x = 0.185, y = 0.515, title = "Stonefire Tavern (Hanci)" },
+        { cat = "prof_mining",     x = 0.505, y = 0.265, title = "Mining Trainer (Geofram Bouldertoe)" },
+        { cat = "prof_blacksmith", x = 0.520, y = 0.420, title = "Blacksmithing Trainer (Great Forge)" },
+        { cat = "prof_herb",       x = 0.675, y = 0.555, title = "Alchemy & Herbalism (Tinker Town)" },
+        { cat = "prof_craft",      x = 0.685, y = 0.445, title = "Engineering Trainer (Tinker Town)" },
+        { cat = "service_trainer", x = 0.690, y = 0.855, title = "Warrior / Hunter Egitmenleri (Military Ward)" },
+    },
+    ["darnassus"] = {
+        { cat = "service_ah",      x = 0.565, y = 0.530, title = "Darnassus Muzayede Evi" },
+        { cat = "service_bank",    x = 0.405, y = 0.435, title = "Darnassus Bankasi" },
+        { cat = "service_inn",     x = 0.625, y = 0.325, title = "Hanci (Craftsmen's Terrace)" },
+        { cat = "prof_herb",       x = 0.545, y = 0.390, title = "Herbalism & Alchemy" },
+        { cat = "prof_craft",      x = 0.605, y = 0.365, title = "Tailoring / Leatherworking / Enchanting" },
+    },
+    ["orgrimmar"] = {
+        { cat = "service_ah",      x = 0.538, y = 0.735, title = "Orgrimmar Muzayede Evi" },
+        { cat = "service_bank",    x = 0.495, y = 0.695, title = "Orgrimmar Bankasi" },
+        { cat = "service_flight",  x = 0.494, y = 0.592, title = "Wind Rider Master (Ucus Noktasi)" },
+        { cat = "service_inn",     x = 0.540, y = 0.685, title = "Hanci (Valley of Strength)" },
+        { cat = "prof_mining",     x = 0.730, y = 0.270, title = "Mining Trainer (Makaru)" },
+        { cat = "prof_blacksmith", x = 0.805, y = 0.235, title = "Blacksmithing Trainer (Valley of Honor)" },
+        { cat = "prof_herb",       x = 0.555, y = 0.395, title = "Herbalism & Alchemy (The Drag)" },
+        { cat = "prof_craft",      x = 0.755, y = 0.250, title = "Engineering / Tailoring / LW" },
+    },
+    ["thunder bluff"] = {
+        { cat = "service_ah",      x = 0.405, y = 0.515, title = "Thunder Bluff Muzayede Evi" },
+        { cat = "service_bank",    x = 0.470, y = 0.585, title = "Thunder Bluff Bankasi" },
+        { cat = "service_flight",  x = 0.470, y = 0.498, title = "Wind Rider Master" },
+        { cat = "prof_mining",     x = 0.345, y = 0.575, title = "Mining Trainer" },
+        { cat = "prof_blacksmith", x = 0.395, y = 0.555, title = "Blacksmithing Trainer" },
+        { cat = "prof_herb",       x = 0.485, y = 0.385, title = "Herbalism & Alchemy" },
+    },
+    ["undercity"] = {
+        { cat = "service_ah",      x = 0.645, y = 0.385, title = "Undercity Muzayede Evi" },
+        { cat = "service_bank",    x = 0.660, y = 0.455, title = "Undercity Bankasi" },
+        { cat = "service_flight",  x = 0.635, y = 0.485, title = "Bat Handler (Ucus Noktasi)" },
+        { cat = "prof_mining",     x = 0.560, y = 0.375, title = "Mining Trainer" },
+        { cat = "prof_blacksmith", x = 0.615, y = 0.295, title = "Blacksmithing Trainer" },
+        { cat = "prof_herb",       x = 0.485, y = 0.695, title = "Herbalism & Alchemy (Apothecarium)" },
+    },
+    ["elwynn forest"] = {
+        { cat = "service_inn",     x = 0.438, y = 0.658, title = "Lion's Pride Inn (Goldshire Hanci)" },
+        { cat = "service_repair",  x = 0.417, y = 0.656, title = "Goldshire Demirci / Tamirci" },
+        { cat = "prof_blacksmith", x = 0.417, y = 0.656, title = "Blacksmithing (Smith Argus)" },
+        { cat = "prof_mining",     x = 0.385, y = 0.820, title = "Fargodeep Madeni (Mining)" },
+        { cat = "service_trainer", x = 0.432, y = 0.658, title = "Goldshire Sinif Egitmenleri" },
+    },
+    ["westfall"] = {
+        { cat = "service_flight",  x = 0.565, y = 0.526, title = "Sentinel Hill Ucus Noktasi" },
+        { cat = "service_inn",     x = 0.528, y = 0.536, title = "Sentinel Hill Hanci" },
+        { cat = "service_repair",  x = 0.554, y = 0.528, title = "Sentinel Hill Tamirci / Satici" },
+        { cat = "prof_mining",     x = 0.415, y = 0.525, title = "Jangolode Madeni (Mining)" },
+    },
+    ["redridge mountains"] = {
+        { cat = "service_flight",  x = 0.306, y = 0.594, title = "Lakeshire Ucus Noktasi" },
+        { cat = "service_inn",     x = 0.270, y = 0.448, title = "Lakeshire Hanci" },
+        { cat = "service_repair",  x = 0.298, y = 0.460, title = "Lakeshire Tamirci / Demirci" },
+        { cat = "prof_blacksmith", x = 0.298, y = 0.460, title = "Lakeshire Ors & Demirci" },
+    },
+    ["duskwood"] = {
+        { cat = "service_flight",  x = 0.775, y = 0.443, title = "Darkshire Ucus Noktasi" },
+        { cat = "service_inn",     x = 0.738, y = 0.444, title = "Scarlet Raven Tavern (Hanci)" },
+        { cat = "service_repair",  x = 0.742, y = 0.486, title = "Darkshire Tamirci / Demirci" },
+        { cat = "prof_blacksmith", x = 0.742, y = 0.486, title = "Darkshire Ors & Demirci" },
+    },
+    ["dun morogh"] = {
+        { cat = "service_inn",     x = 0.474, y = 0.525, title = "Thunderbrew Distillery (Kharanos)" },
+        { cat = "service_repair",  x = 0.470, y = 0.520, title = "Kharanos Tamirci" },
+        { cat = "prof_blacksmith", x = 0.470, y = 0.520, title = "Kharanos Blacksmithing" },
+        { cat = "prof_mining",     x = 0.695, y = 0.555, title = "Gol'Bolar Quarry (Mining)" },
+    },
+    ["loch modan"] = {
+        { cat = "service_flight",  x = 0.339, y = 0.509, title = "Thelsamar Ucus Noktasi" },
+        { cat = "service_inn",     x = 0.355, y = 0.484, title = "Stoutlager Inn (Thelsamar)" },
+        { cat = "service_repair",  x = 0.348, y = 0.488, title = "Thelsamar Tamirci" },
+    },
+    ["northern barrens"] = {
+        { cat = "service_flight",  x = 0.515, y = 0.303, title = "Crossroads Ucus Noktasi" },
+        { cat = "service_flight",  x = 0.631, y = 0.372, title = "Ratchet Ucus Noktasi" },
+        { cat = "service_inn",     x = 0.520, y = 0.299, title = "Crossroads Hanci" },
+        { cat = "service_bank",    x = 0.626, y = 0.375, title = "Ratchet Bankasi" },
+        { cat = "service_repair",  x = 0.512, y = 0.306, title = "Crossroads Tamirci" },
+    },
+    ["tanaris"] = {
+        { cat = "service_ah",      x = 0.518, y = 0.285, title = "Gadgetzan Muzayede Evi" },
+        { cat = "service_bank",    x = 0.523, y = 0.288, title = "Gadgetzan Bankasi" },
+        { cat = "service_flight",  x = 0.510, y = 0.293, title = "Gadgetzan Ucus Noktasi" },
+        { cat = "service_inn",     x = 0.525, y = 0.279, title = "Gadgetzan Hanci" },
+    },
+}
+
+local function CollectServicePinsForMap(mapID, filters)
+    local out = {}
+    local mapName = ns:GetMapName(mapID)
+    local lowName = (ns:IsSafeString(mapName) and string.lower(mapName)) or ""
+
+    local zoneList = ZONE_SERVICE_NODES[lowName]
+    if not zoneList and lowName ~= "" then
+        for k, v in pairs(ZONE_SERVICE_NODES) do
+            if lowName:find(k, 1, true) then
+                zoneList = v
+                break
+            end
+        end
+    end
+
+    local seenSvc = {}
+    if zoneList then
+        for i = 1, #zoneList do
+            local n = zoneList[i]
+            if filters[n.cat] then
+                local def = FILTER_DEF_BY_KEY[n.cat]
+                local sk = n.cat .. ":" .. math.floor(n.x * 50) .. ":" .. math.floor(n.y * 50)
+                if not seenSvc[sk] then
+                    seenSvc[sk] = true
+                    table.insert(out, {
+                        questID = -10000 - i,
+                        mapID = mapID,
+                        x = n.x,
+                        y = n.y,
+                        pinType = "service",
+                        serviceCat = n.cat,
+                        serviceLabel = def and def.label or n.cat,
+                        serviceIcon = def and def.icon or "Interface\\Icons\\INV_Misc_Map_01",
+                        serviceColor = def and def.color or { 1, 0.85, 0.25 },
+                        title = n.title,
+                    })
+                end
+            end
+        end
+    end
+
+    -- Dinamik Ucus Noktasi taramasi (her haritada otomatik calisir)
+    if filters.service_flight then
+        local okTaxi, nodes = ns:TrySafeC("C_TaxiMap", "GetAllTaxiNodes", mapID)
+        if okTaxi and type(nodes) == "table" then
+            local def = FILTER_DEF_BY_KEY.service_flight
+            for i = 1, #nodes do
+                local tn = nodes[i]
+                if type(tn) == "table" and tn.position and type(tn.position.GetXY) == "function" then
+                    local okXY, tx, ty = pcall(tn.position.GetXY, tn.position)
+                    if okXY and ns:IsSafeNumber(tx) and ns:IsSafeNumber(ty) and (tx > 0 or ty > 0) then
+                        local sk = "service_flight:" .. math.floor(tx * 50) .. ":" .. math.floor(ty * 50)
+                        if not seenSvc[sk] then
+                            seenSvc[sk] = true
+                            table.insert(out, {
+                                questID = -20000 - i,
+                                mapID = mapID,
+                                x = tx,
+                                y = ty,
+                                pinType = "service",
+                                serviceCat = "service_flight",
+                                serviceLabel = def.label,
+                                serviceIcon = def.icon,
+                                serviceColor = def.color,
+                                title = (ns:IsSafeString(tn.name) and tn.name ~= "") and ("Ucus: " .. tn.name) or "Ucus Noktasi",
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return out
+end
+
+-- M Haritasi sol ustunde acilir/kapanir Filtre Ikonu ve Menusu
+local wmFilterBtn = nil
+local wmFilterMenu = nil
+local wmFilterChecks = {}
+
+local function RefreshFilterMenuChecks()
+    local mf = GetMapFilters()
+    for i = 1, #wmFilterChecks do
+        local cb = wmFilterChecks[i]
+        if cb and cb._filterKey then
+            cb:SetChecked(mf[cb._filterKey] == true)
+        end
+    end
+end
+
+local function EnsureWorldMapFilterUI()
+    if not WorldMapFrame or ns:IsInCombat() then return end
+
+    if not wmFilterBtn then
+        local btn = CreateFrame("Button", "QuestGoToZWorldMapFilterBtn", WorldMapFrame, "BackdropTemplate")
+        btn:SetSize(28, 28)
+        btn:SetPoint("TOPLEFT", WorldMapFrame, "TOPLEFT", 14, -36)
+        btn:SetFrameStrata("DIALOG")
+        btn:SetFrameLevel(500)
+        btn:SetBackdrop({
+            bgFile = "Interface\\Buttons\\WHITE8X8",
+            edgeFile = "Interface\\Buttons\\WHITE8X8",
+            edgeSize = 1,
+            insets = { left = 1, right = 1, top = 1, bottom = 1 },
+        })
+        btn:SetBackdropColor(0.05, 0.08, 0.14, 0.94)
+        btn:SetBackdropBorderColor(1.0, 0.84, 0.28, 0.92)
+
+        local ic = btn:CreateTexture(nil, "ARTWORK")
+        ic:SetPoint("TOPLEFT", 3, -3)
+        ic:SetPoint("BOTTOMRIGHT", -3, 3)
+        ic:SetTexture("Interface\\Icons\\INV_Misc_Map_01")
+        ic:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+        local hl = btn:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetAllPoints()
+        hl:SetColorTexture(1, 1, 1, 0.22)
+
+        btn:SetScript("OnEnter", function(selfB)
+            if GameTooltip then
+                GameTooltip:SetOwner(selfB, "ANCHOR_RIGHT")
+                GameTooltip:SetText("QuestGoToZ Harita Filtreleri", 1.0, 0.86, 0.28)
+                GameTooltip:AddLine("Gorevler, AH, Banka, Mining, Blacksmithing vb.", 0.82, 0.88, 0.96)
+                GameTooltip:AddLine("Acip kapatmak icin tikla", 0.35, 1.0, 0.55)
+                GameTooltip:Show()
+            end
+        end)
+        btn:SetScript("OnLeave", function()
+            if GameTooltip then GameTooltip:Hide() end
+        end)
+
+        -- Acilir Filtre Menusu
+        local menu = CreateFrame("Frame", "QuestGoToZWorldMapFilterMenu", WorldMapFrame, "BackdropTemplate")
+        menu:SetSize(236, 36 + #MAP_FILTER_DEFS * 22 + 34)
+        menu:SetPoint("TOPLEFT", btn, "BOTTOMLEFT", 0, -4)
+        menu:SetFrameStrata("DIALOG")
+        menu:SetFrameLevel((btn:GetFrameLevel() or 40) + 10)
+        menu:SetBackdrop({
+            bgFile = "Interface\\Buttons\\WHITE8X8",
+            edgeFile = "Interface\\Buttons\\WHITE8X8",
+            edgeSize = 1,
+            insets = { left = 1, right = 1, top = 1, bottom = 1 },
+        })
+        menu:SetBackdropColor(0.04, 0.06, 0.11, 0.96)
+        menu:SetBackdropBorderColor(0.45, 0.78, 1.0, 0.75)
+
+        local mTitle = menu:CreateFontString(nil, "OVERLAY")
+        mTitle:SetFont("Fonts\\ARIALN.TTF", 12, "")
+        mTitle:SetShadowOffset(1, -1)
+        mTitle:SetShadowColor(0, 0, 0, 1)
+        mTitle:SetTextColor(1.0, 0.86, 0.32)
+        mTitle:SetPoint("TOPLEFT", menu, "TOPLEFT", 10, -9)
+        mTitle:SetText("Harita Gosterim Filtreleri")
+
+        for i = 1, #MAP_FILTER_DEFS do
+            local def = MAP_FILTER_DEFS[i]
+            local yOff = -(30 + (i - 1) * 22)
+
+            local cb = CreateFrame("CheckButton", nil, menu, "UICheckButtonTemplate")
+            cb:SetSize(20, 20)
+            cb:SetPoint("TOPLEFT", menu, "TOPLEFT", 8, yOff)
+            cb._filterKey = def.key
+
+            local icTex = menu:CreateTexture(nil, "ARTWORK")
+            icTex:SetSize(14, 14)
+            icTex:SetPoint("LEFT", cb, "RIGHT", 2, 0)
+            icTex:SetTexture(def.icon)
+            if def.icon:find("Interface\\Icons\\", 1, true) then
+                icTex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+            end
+
+            local lbl = menu:CreateFontString(nil, "OVERLAY")
+            lbl:SetFont("Fonts\\ARIALN.TTF", 11, "")
+            lbl:SetShadowOffset(1, -1)
+            lbl:SetShadowColor(0, 0, 0, 1)
+            lbl:SetTextColor(0.92, 0.94, 0.98)
+            lbl:SetPoint("LEFT", icTex, "RIGHT", 6, 0)
+            lbl:SetText(def.label)
+
+            cb:SetScript("OnClick", function(selfCB)
+                local mf = GetMapFilters()
+                mf[def.key] = selfCB:GetChecked() and true or false
+                if ns.db and mf[def.key] then ns.db.showWorldMapPins = true end
+                Waypoint:RefreshWorldMapCompletedCircles()
+            end)
+            wmFilterChecks[i] = cb
+        end
+
+        local function MakeQuickBtn(w, text, xOff, onClick)
+            local qb = CreateFrame("Button", nil, menu, "BackdropTemplate")
+            qb:SetSize(w, 20)
+            qb:SetPoint("BOTTOMLEFT", menu, "BOTTOMLEFT", xOff, 8)
+            qb:SetBackdrop({
+                bgFile = "Interface\\Buttons\\WHITE8X8",
+                edgeFile = "Interface\\Buttons\\WHITE8X8",
+                edgeSize = 1,
+                insets = { left = 1, right = 1, top = 1, bottom = 1 },
+            })
+            qb:SetBackdropColor(0.10, 0.16, 0.26, 0.90)
+            qb:SetBackdropBorderColor(1, 1, 1, 0.22)
+            local qt = qb:CreateFontString(nil, "OVERLAY")
+            qt:SetFont("Fonts\\ARIALN.TTF", 10, "")
+            qt:SetPoint("CENTER", 0, 0)
+            qt:SetTextColor(0.95, 0.97, 1.0)
+            qt:SetText(text)
+            qb:SetScript("OnClick", onClick)
+            return qb
+        end
+
+        MakeQuickBtn(68, "Hepsi Ac", 8, function()
+            local mf = GetMapFilters()
+            for i = 1, #MAP_FILTER_DEFS do mf[MAP_FILTER_DEFS[i].key] = true end
+            if ns.db then ns.db.showWorldMapPins = true end
+            RefreshFilterMenuChecks()
+            Waypoint:RefreshWorldMapCompletedCircles()
+        end)
+        MakeQuickBtn(78, "Sadece Gorev", 80, function()
+            local mf = GetMapFilters()
+            for i = 1, #MAP_FILTER_DEFS do
+                local k = MAP_FILTER_DEFS[i].key
+                mf[k] = (k:sub(1, 7) == "quests_")
+            end
+            if ns.db then ns.db.showWorldMapPins = true end
+            RefreshFilterMenuChecks()
+            Waypoint:RefreshWorldMapCompletedCircles()
+        end)
+        MakeQuickBtn(66, "Kapat", 162, function()
+            local mf = GetMapFilters()
+            for i = 1, #MAP_FILTER_DEFS do mf[MAP_FILTER_DEFS[i].key] = false end
+            RefreshFilterMenuChecks()
+            Waypoint:RefreshWorldMapCompletedCircles()
+        end)
+
+        menu:Hide()
+        wmFilterMenu = menu
+
+        btn:SetScript("OnClick", function()
+            if ns:IsInCombat() then return end
+            if wmFilterMenu:IsShown() then
+                wmFilterMenu:Hide()
+            else
+                RefreshFilterMenuChecks()
+                wmFilterMenu:Show()
+            end
+        end)
+
+        wmFilterBtn = btn
+    end
+
+    wmFilterBtn:Show()
+end
+
+function Waypoint:RefreshWorldMapCompletedCircles()
+    if ns:IsInCombat() then
+        ns:RunOutOfCombat("refresh_worldmap_pins", function()
+            Waypoint:RefreshWorldMapCompletedCircles()
+        end)
+        return
+    end
+    if not WorldMapFrame or not WorldMapFrame:IsShown() then
+        if wmFilterMenu then wmFilterMenu:Hide() end
+        return
+    end
+    EnsureWorldMapFilterUI()
+
+    local db = ns.db or ns.DEFAULTS
+    if db.enableQuestModule == false then
+        for i = 1, #worldMapPins do
+            worldMapPins[i]:Hide()
+        end
+        return
+    end
+    if type(WorldMapFrame.GetCanvas) ~= "function" or type(WorldMapFrame.GetMapID) ~= "function" then
+        return
+    end
+
+    local canvas = WorldMapFrame:GetCanvas()
+    local mapID = WorldMapFrame:GetMapID()
+    if not canvas or not ns:IsSafeNumber(mapID) then
+        return
+    end
+
+    if not worldMapOverlay then
+        worldMapOverlay = CreateFrame("Frame", "QuestGoToZWorldMapOverlay", canvas)
+        worldMapOverlay:SetAllPoints(canvas)
+        pcall(worldMapOverlay.SetFrameLevel, worldMapOverlay, math.max((canvas:GetFrameLevel() or 1) + 2200, 2200))
+        worldMapOverlay:EnableMouse(false)
+        worldMapOverlay:Show()
+    elseif worldMapOverlay:GetParent() ~= canvas then
+        worldMapOverlay:SetParent(canvas)
+        worldMapOverlay:SetAllPoints(canvas)
+        pcall(worldMapOverlay.SetFrameLevel, worldMapOverlay, math.max((canvas:GetFrameLevel() or 1) + 2200, 2200))
+        worldMapOverlay:Show()
+    end
+
+    local cw = canvas:GetWidth() or 0
+    local ch = canvas:GetHeight() or 0
+    if cw <= 0 or ch <= 0 then
+        return
+    end
+
+    local filters = GetMapFilters()
+    local rawQuestPts = self:CollectMapQuestPoints(mapID)
+    local points = {}
+    for i = 1, #rawQuestPts do
+        local pt = rawQuestPts[i]
+        if (pt.pinType == "active" and filters.quests_active)
+            or (pt.pinType == "completed" and filters.quests_completed)
+            or (pt.pinType == "available" and filters.quests_available) then
+            table.insert(points, pt)
+        end
+    end
+
+    local svcPts = CollectServicePinsForMap(mapID, filters)
+    for i = 1, #svcPts do
+        table.insert(points, svcPts[i])
+    end
+
     for i = 1, #points do
         local pt = points[i]
         local pin = GetOrCreateWorldMapPin(i)
         pin.pinData = pt
         pin:ClearAllPoints()
         pin:SetPoint("CENTER", canvas, "TOPLEFT", pt.x * cw, -pt.y * ch)
+        local isSelected = (ns.activeQuestID == pt.questID)
 
-        if pt.pinType == "completed" then
-            -- Tamamlanmis gorev: parlak YESIL DAIRE
-            pin:SetSize(28, 28)
-            pin.fill:SetVertexColor(0.12, 0.92, 0.32, 0.42)
-            pin.fill:Show()
-            pin.ring:SetVertexColor(0.15, 1.0, 0.35, 1.0)
-            pin.ring:Show()
-            pin.ring2:SetVertexColor(0.20, 1.0, 0.40, 0.95)
-            pin.ring2:Show()
-            pin.icon:Hide()
-        elseif pt.pinType == "available" then
-            -- Alinabilir gorev: parlak ! ikonu (Ana gorevde turuncu halka)
-            pin:SetSize(20, 20)
+        if pt.pinType == "service" then
+            pin:SetSize(18, 18)
             pin.fill:Hide()
-            pin.ring:SetSize(22, 22)
-            if pt.isMain then
-                pin.ring:SetVertexColor(1.0, 0.50, 0.08, 0.95)
+            if isSelected then
+                pin.ring:SetSize(22, 22)
+                pin.ring:SetVertexColor(0.25, 1.0, 0.45, 0.75)
+                pin.ring:Show()
             else
-                pin.ring:SetVertexColor(1.0, 0.82, 0.15, 0.65)
+                pin.ring:Hide()
             end
-            pin.ring:Show()
+            pin.ring2:Hide()
+            pin.icon:SetSize(16, 16)
+            pin.icon:SetTexture(pt.serviceIcon)
+            pin.icon:SetVertexColor(1, 1, 1, 1)
+            if pt.serviceIcon and pt.serviceIcon:find("Interface\\Icons\\", 1, true) then
+                pin.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+            else
+                pin.icon:SetTexCoord(0, 1, 0, 1)
+            end
+            pin.icon:Show()
+        elseif pt.pinType == "completed" then
+            -- Sade, arkasiz altin teslim (?) ikonu
+            pin:SetSize(18, 18)
+            pin.fill:Hide()
+            if isSelected then
+                pin.ring:SetSize(22, 22)
+                pin.ring:SetVertexColor(0.20, 1.0, 0.45, 0.80)
+                pin.ring:Show()
+            else
+                pin.ring:Hide()
+            end
+            pin.ring2:Hide()
+            pin.icon:SetSize(16, 16)
+            pin.icon:SetTexture("Interface\\GossipFrame\\ActiveQuestIcon")
+            pin.icon:SetTexCoord(0, 1, 0, 1)
+            pin.icon:SetVertexColor(1, 1, 1, 1)
+            pin.icon:Show()
+        elseif pt.pinType == "available" then
+            -- Sade, arkasiz altin alinabilir (!) ikonu
+            pin:SetSize(18, 18)
+            pin.fill:Hide()
+            if isSelected then
+                pin.ring:SetSize(22, 22)
+                pin.ring:SetVertexColor(0.30, 0.90, 1.0, 0.80)
+                pin.ring:Show()
+            else
+                pin.ring:Hide()
+            end
             pin.ring2:Hide()
             pin.icon:SetSize(16, 16)
             pin.icon:SetTexture("Interface\\GossipFrame\\AvailableQuestIcon")
+            pin.icon:SetTexCoord(0, 1, 0, 1)
+            pin.icon:SetVertexColor(1, 1, 1, 1)
             pin.icon:Show()
         else
-            -- Devam eden gorev: kilic veya el ikonu (Ana gorevde turuncu halka)
-            pin:SetSize(20, 20)
+            -- Tamamen saydam, arkasiz ve bordersiz (mob rozetiyle ayni el/kilic)
+            pin:SetSize(15, 15)
             pin.fill:Hide()
-            pin.ring:SetSize(22, 22)
-            if pt.isMain then
-                pin.ring:SetVertexColor(1.0, 0.50, 0.08, 0.95)
-            else
-                pin.ring:SetVertexColor(1.0, 0.78, 0.18, 0.55)
-            end
-            pin.ring:Show()
+            pin.ring:Hide()
             pin.ring2:Hide()
             pin.icon:SetSize(14, 14)
-            local kind = GetQuestPinKind(pt.questID)
-            pin.icon:SetTexture(kind == "loot" and "Interface\\Cursor\\Pickup" or "Interface\\Cursor\\Attack")
+            pin.icon:SetTexCoord(0, 1, 0, 1)
+            if isSelected then
+                pin.icon:SetVertexColor(0.45, 1.0, 0.55, 1.0)
+            else
+                pin.icon:SetVertexColor(1.0, 1.0, 1.0, 1.0)
+            end
+            if pt.kind == "loot" or pt.kind == "object" then
+                pin.icon:SetTexture("Interface\\Cursor\\Pickup")
+            else
+                pin.icon:SetTexture("Interface\\Cursor\\Attack")
+            end
             pin.icon:Show()
         end
 
@@ -888,22 +1872,84 @@ local function InstallWorldMapHooks()
 
     WorldMapFrame:HookScript("OnShow", function()
         Waypoint:RefreshWorldMapCompletedCircles()
+        ns:TrySafeC("C_Timer", "After", 0.08, function()
+            Waypoint:RefreshWorldMapCompletedCircles()
+        end)
+    end)
+    WorldMapFrame:HookScript("OnHide", function()
+        if wmFilterMenu then wmFilterMenu:Hide() end
     end)
 
     if type(WorldMapFrame.SetMapID) == "function" then
         hooksecurefunc(WorldMapFrame, "SetMapID", function()
             Waypoint:RefreshWorldMapCompletedCircles()
+            ns:TrySafeC("C_Timer", "After", 0.08, function()
+                Waypoint:RefreshWorldMapCompletedCircles()
+            end)
         end)
     end
     if type(WorldMapFrame.OnMapChanged) == "function" then
         hooksecurefunc(WorldMapFrame, "OnMapChanged", function()
             Waypoint:RefreshWorldMapCompletedCircles()
+            ns:TrySafeC("C_Timer", "After", 0.08, function()
+                Waypoint:RefreshWorldMapCompletedCircles()
+            end)
         end)
+    end
+end
+
+-- Gorev modulu acikken Blizzard'in kendi sagdaki ObjectiveTrackerFrame / QuestWatchFrame'ini gizle (combat-safe)
+local blizzTrackerHooked = false
+
+function Waypoint:SyncBlizzardObjectiveTrackerVisibility()
+    ns:RunOutOfCombat("sync_blizz_tracker", function()
+        local db = ns.db or ns.DEFAULTS
+        local hideBlizz = (db.enableQuestModule ~= false) and (db.showQuestList ~= false)
+
+        local frames = { _G.ObjectiveTrackerFrame, _G.QuestWatchFrame }
+        for i = 1, #frames do
+            local f = frames[i]
+            if type(f) == "table" then
+                if hideBlizz then
+                    if type(f.SetAlpha) == "function" then pcall(f.SetAlpha, f, 0) end
+                    if type(f.Hide) == "function" and f:IsShown() then pcall(f.Hide, f) end
+                else
+                    if type(f.SetAlpha) == "function" then pcall(f.SetAlpha, f, 1) end
+                    if type(f.Show) == "function" and not f:IsShown() then pcall(f.Show, f) end
+                end
+            end
+        end
+    end)
+end
+
+local function HookBlizzardTrackerHide()
+    if blizzTrackerHooked then return end
+    blizzTrackerHooked = true
+    local frames = { _G.ObjectiveTrackerFrame, _G.QuestWatchFrame }
+    for i = 1, #frames do
+        local f = frames[i]
+        if type(f) == "table" and type(f.Show) == "function" and type(_G.hooksecurefunc) == "function" then
+            hooksecurefunc(f, "Show", function(selfF)
+                local db = ns.db or ns.DEFAULTS
+                if (db.enableQuestModule ~= false) and (db.showQuestList ~= false) then
+                    if type(selfF.SetAlpha) == "function" then pcall(selfF.SetAlpha, selfF, 0) end
+                    if not ns:IsInCombat() and type(selfF.Hide) == "function" then
+                        pcall(selfF.Hide, selfF)
+                    end
+                end
+            end)
+        end
     end
 end
 
 ns:RegisterCallback("PLAYER_LOGIN", function()
     InstallWorldMapHooks()
+    HookBlizzardTrackerHide()
+    Waypoint:SyncBlizzardObjectiveTrackerVisibility()
+end)
+
+ns:RegisterCallback("COMBAT_ENDED", function()
+    Waypoint:SyncBlizzardObjectiveTrackerVisibility()
 end)
 
 ns:RegisterCallback("QUEST_LOG_UPDATE", function()
@@ -964,4 +2010,5 @@ end)
 ns:RegisterCallback("CONFIG_CHANGED", function()
     Waypoint:RequestTrackerRefresh()
     Waypoint:RefreshWorldMapCompletedCircles()
+    Waypoint:SyncBlizzardObjectiveTrackerVisibility()
 end)

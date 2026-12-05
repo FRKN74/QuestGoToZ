@@ -980,3 +980,96 @@ SlashCmdList["QUESTGOTOZ"] = function(msg)
         Config:Toggle()
     end
 end
+
+-- =====================================================================
+-- Minimap Ayarlar Ikonu (/frkn yazmadan tek tikla ayarlara erisim)
+-- =====================================================================
+local configMinimapBtn = nil
+
+local function PositionConfigMinimapButton(angle)
+    if not configMinimapBtn or not _G.Minimap then return end
+    local half = (_G.Minimap:GetWidth() or 140) / 2
+    local radius = half + 5
+    local rad = math.rad(angle or 225)
+    configMinimapBtn:ClearAllPoints()
+    configMinimapBtn:SetPoint("CENTER", _G.Minimap, "CENTER", math.cos(rad) * radius, math.sin(rad) * radius)
+end
+
+local function CreateConfigMinimapButton()
+    if configMinimapBtn or not _G.Minimap then return end
+
+    local btn = CreateFrame("Button", "QuestGoToZConfigMinimapBtn", _G.Minimap, "BackdropTemplate")
+    btn:SetSize(28, 28)
+    btn:SetFrameStrata("MEDIUM")
+    btn:SetFrameLevel(8)
+    btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    btn:SetBackdrop({
+        bgFile = "Interface\\Buttons\\WHITE8X8",
+        edgeFile = "Interface\\Buttons\\WHITE8X8",
+        edgeSize = 1,
+        insets = { left = 1, right = 1, top = 1, bottom = 1 },
+    })
+    btn:SetBackdropColor(0.05, 0.08, 0.14, 0.92)
+    btn:SetBackdropBorderColor(0.35, 0.85, 1.0, 0.90)
+
+    local icon = btn:CreateTexture(nil, "ARTWORK")
+    icon:SetPoint("TOPLEFT", 2, -2)
+    icon:SetPoint("BOTTOMRIGHT", -2, 2)
+    icon:SetTexture("Interface\\Icons\\Trade_Engineering")
+    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+    local hl = btn:CreateTexture(nil, "HIGHLIGHT")
+    hl:SetAllPoints()
+    hl:SetColorTexture(1, 1, 1, 0.22)
+
+    local dragging = false
+    btn:RegisterForDrag("LeftButton")
+    btn:SetScript("OnDragStart", function(selfB)
+        dragging = true
+        selfB:SetScript("OnUpdate", function()
+            if not dragging then return end
+            local mx, my = _G.Minimap:GetCenter()
+            if not mx then return end
+            local scale = UIParent:GetEffectiveScale()
+            local cx, cy = GetCursorPosition()
+            cx, cy = cx / scale, cy / scale
+            local ang = math.deg(math.atan2(cy - my, cx - mx))
+            if ang < 0 then ang = ang + 360 end
+            if ns.db then ns.db.configMinimapAngle = ang end
+            PositionConfigMinimapButton(ang)
+        end)
+    end)
+    btn:SetScript("OnDragStop", function(selfB)
+        dragging = false
+        selfB:SetScript("OnUpdate", nil)
+    end)
+    btn:SetScript("OnClick", function(_, button)
+        if button == "RightButton" then
+            if ns.Nearby and type(ns.Nearby.ToggleVisibility) == "function" then
+                ns.Nearby:ToggleVisibility()
+            end
+        else
+            Config:Toggle()
+        end
+    end)
+    btn:SetScript("OnEnter", function(selfB)
+        if not GameTooltip then return end
+        GameTooltip:SetOwner(selfB, "ANCHOR_LEFT")
+        GameTooltip:SetText("QuestGoToZ Ayarlar", 0.35, 0.88, 1.0)
+        GameTooltip:AddLine("Sol tik: Ayarlar penceresini ac (/frkn)", 0.90, 0.94, 1.0)
+        GameTooltip:AddLine("Sag tik: Gorev listesini gizle / goster", 0.80, 0.86, 0.94)
+        GameTooltip:AddLine("Surukle: Minimap kenarinda tasi", 0.62, 0.70, 0.80)
+        GameTooltip:Show()
+    end)
+    btn:SetScript("OnLeave", function()
+        if GameTooltip then GameTooltip:Hide() end
+    end)
+
+    configMinimapBtn = btn
+    local angle = (ns.db and ns.db.configMinimapAngle) or 225
+    PositionConfigMinimapButton(angle)
+end
+
+ns:RegisterCallback("PLAYER_LOGIN", function()
+    CreateConfigMinimapButton()
+end)

@@ -813,7 +813,7 @@ local function EnsureDurabilityBanner()
     mainTxt:SetShadowColor(0, 0, 0, 1)
     mainTxt:SetTextColor(1.0, 0.88, 0.35)
     mainTxt:SetPoint("TOPLEFT", icon, "TOPRIGHT", 10, 2)
-    mainTxt:SetText("Ekipmanlarini tamir etmeden gitme!")
+    mainTxt:SetText("Ekipmanlarını tamir et !")
     f.mainTxt = mainTxt
 
     local subTxt = f:CreateFontString(nil, "OVERLAY")
@@ -907,7 +907,7 @@ function Comfort:CheckDurabilityAlert()
             local services = self:GetNearestServices(playerMapID, px, py, mapWidth, mapHeight)
             local vendor = services[1]
             local extra = vendor and (" En yakin satici/tamirci: |cffffff00" .. vendor.title .. "|r") or ""
-            ns:Print(string.format("|cffff6644Ekipmanlarini tamir etmeden gitme!|r (En dusuk: %%%d)%s", rounded, extra))
+            ns:Print(string.format("|cffff6644Ekipmanlarını tamir et !|r (En dusuk: %%%d)%s", rounded, extra))
         end
     else
         durabilityAlertSent = false

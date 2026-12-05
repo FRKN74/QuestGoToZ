@@ -237,6 +237,92 @@ local function TriggerFirstApproachAlert(row)
     end
 end
 
+-- Gorevin parti uyelerinden kimlerle paylasilabilecegini hesaplar
+local function GetShareablePartyInfo(questID)
+    if not ns:IsSafeNumber(questID) or questID <= 0 then
+        return nil
+    end
+    local okGrp, inGroup = ns:SafeGlobal("IsInGroup")
+    if not (okGrp and inGroup) then
+        return nil
+    end
+
+    local okPush, isPushable = ns:TrySafeC("C_QuestLog", "IsPushableQuest", questID)
+    if not okPush then
+        local okIdx, logIdx = ns:TrySafeC("C_QuestLog", "GetLogIndexForQuestID", questID)
+        if okIdx and ns:IsSafeNumber(logIdx) then
+            local okP2, p2 = ns:SafeGlobal("GetQuestLogPushable", logIdx)
+            if okP2 then isPushable = p2 end
+        end
+    end
+
+    if isPushable == false then
+        return { pushable = false, canShare = {}, alreadyOn = {} }
+    end
+
+    local canShare = {}
+    local alreadyOn = {}
+    for i = 1, 4 do
+        local unit = "party" .. i
+        local okEx, exists = ns:SafeGlobal("UnitExists", unit)
+        if okEx and exists then
+            local okN, name = ns:SafeGlobal("UnitName", unit)
+            local okConn, connected = ns:SafeGlobal("UnitIsConnected", unit)
+            local safeName = (okN and ns:IsSafeString(name)) and name or unit
+            local onQuest = false
+            local okOn, resOn = ns:TrySafeC("C_QuestLog", "IsUnitOnQuest", unit, questID)
+            if okOn and resOn == true then
+                onQuest = true
+            else
+                local okOn2, resOn2 = ns:SafeGlobal("IsUnitOnQuestByQuestID", questID, unit)
+                if okOn2 and resOn2 == true then
+                    onQuest = true
+                end
+            end
+
+            if onQuest then
+                table.insert(alreadyOn, safeName)
+            elseif okConn and connected then
+                table.insert(canShare, safeName)
+            end
+        end
+    end
+
+    return {
+        pushable = true,
+        canShare = canShare,
+        alreadyOn = alreadyOn,
+    }
+end
+
+-- Dunya Haritasini (M) dogrudan gorevin haritasinda acip konumunu pingler
+local function OpenQuestOnWorldMap(questID, fallbackLoc)
+    if ns:IsInCombat() then
+        ns:Print("Savas sirasinda harita acilamaz.")
+        return
+    end
+    local loc = (ns:IsSafeNumber(questID) and questID > 0 and ns:GetQuestLocation(questID)) or fallbackLoc
+    if not loc or not ns:IsSafeNumber(loc.mapID) then
+        ns:Print("Bu gorev icin harita konumu bulunamadi.")
+        return
+    end
+
+    if type(_G.OpenWorldMap) == "function" then
+        pcall(_G.OpenWorldMap, loc.mapID)
+    elseif _G.WorldMapFrame then
+        if not _G.WorldMapFrame:IsShown() and type(_G.ToggleWorldMap) == "function" then
+            pcall(_G.ToggleWorldMap)
+        end
+        if type(_G.WorldMapFrame.SetMapID) == "function" then
+            pcall(_G.WorldMapFrame.SetMapID, _G.WorldMapFrame, loc.mapID)
+        end
+    end
+
+    if type(ns.PingQuestNPC) == "function" then
+        ns:PingQuestNPC(loc, loc.isComplete and "turnin" or (loc.isAvailable and "available" or "quest"))
+    end
+end
+
 local function ShowQuestTooltip(anchor, row)
     if not GameTooltip or not row or not row.questID then
         return
@@ -290,7 +376,7 @@ local function ShowQuestTooltip(anchor, row)
         end
     end
 
-    -- Parti uyelerinin detayli gorev durumu (alt alta, sinif renkli + renkli durum)
+    -- Parti uyelerinin detayli gorev durumu + kimlerle paylasilabilir bilgisi
     if ns.PartySync and row.questID and row.questID > 0 then
         ns.PartySync:RequestQuestStatus(row.questID)
         local pRows = ns.PartySync:GetDetailedPartyStatus(row.questID)
@@ -304,12 +390,26 @@ local function ShowQuestTooltip(anchor, row)
         end
     end
 
+    if row.questID and row.questID > 0 and row.groupType ~= "available" and row.groupType ~= "trainer" then
+        local shareInfo = GetShareablePartyInfo(row.questID)
+        if shareInfo then
+            GameTooltip:AddLine(" ")
+            if not shareInfo.pushable then
+                GameTooltip:AddLine("Paylasim: Bu gorev paylasilamaz", 0.85, 0.45, 0.45)
+            elseif #shareInfo.canShare > 0 then
+                GameTooltip:AddLine("Paylasilabilir (" .. #shareInfo.canShare .. "): " .. table.concat(shareInfo.canShare, ", "), 0.30, 1.0, 0.50, true)
+            else
+                GameTooltip:AddLine("Paylasim: Gruptaki herkes bu gorevde", 0.70, 0.82, 0.95)
+            end
+        end
+    end
+
     GameTooltip:AddLine(" ")
     if row.hasLocation then
         if row.questID and row.questID > 0 and row.groupType ~= "available" then
-            GameTooltip:AddLine("Sol tik: Yonlendir | Sag tik: Detay | Shift+Tik: Link", 0.7, 0.8, 0.9)
+            GameTooltip:AddLine("Sol tik: Yol goster | ... ikonu: Haritada ac | Sag tik: Detay", 0.7, 0.8, 0.9)
         else
-            GameTooltip:AddLine("Sol tik: Haritada yonlendir", 0.7, 0.8, 0.9)
+            GameTooltip:AddLine("Sol tik: Yol goster | ! ikonu: Haritada ac", 0.7, 0.8, 0.9)
         end
     else
         if row.questID and row.questID > 0 and row.groupType ~= "available" then
@@ -329,6 +429,17 @@ local function OpenQuestDetailsPanel(questID)
         ns:Print("Savas sirasinda gorev detay penceresi acilamaz.")
         return
     end
+    -- Gorev detayini acarken parti icinde kimlerle paylasilabilecegini de bilgi olarak goster
+    local shareInfo = GetShareablePartyInfo(questID)
+    if shareInfo then
+        if not shareInfo.pushable then
+            ns:Print("Gorev paylasimi: Bu gorev paylasilamaz.")
+        elseif #shareInfo.canShare > 0 then
+            ns:Print("|cff33ff66Paylasilabilecek parti uyeleri:|r " .. table.concat(shareInfo.canShare, ", "))
+        else
+            ns:Print("Gorev paylasimi: Gruptaki herkes zaten bu gorevde.")
+        end
+    end
     if type(_G.QuestMapFrame_OpenToQuestDetails) == "function" then
         pcall(_G.QuestMapFrame_OpenToQuestDetails, questID)
         return
@@ -343,6 +454,31 @@ local function OpenQuestDetailsPanel(questID)
     end
 end
 
+local MAX_OBJECTIVE_SUBLINES = 5
+local collapsedQuests = {} -- Tek tek gorevlerin hedeflerini gizlemek icin (-) butonu
+
+local function GetQuestDifficultyRGB(level)
+    if ns:IsSafeNumber(level) and level > 0 then
+        local okCol, col = ns:SafeGlobal("GetQuestDifficultyColor", level)
+        if okCol and type(col) == "table" and ns:IsSafeNumber(col.r) and ns:IsSafeNumber(col.g) and ns:IsSafeNumber(col.b) then
+            return col.r, col.g, col.b
+        end
+    end
+    return 1.0, 0.85, 0.20
+end
+
+local function GetQuestSpecialItem(questID)
+    if not ns:IsSafeNumber(questID) or questID <= 0 then return nil, nil end
+    local okIdx, logIdx = ns:TrySafeC("C_QuestLog", "GetLogIndexForQuestID", questID)
+    if okIdx and ns:IsSafeNumber(logIdx) and logIdx > 0 then
+        local okSp, link, icon = ns:SafeGlobal("GetQuestLogSpecialItemInfo", logIdx)
+        if okSp and ns:IsSafeString(link) and icon then
+            return link, icon
+        end
+    end
+    return nil, nil
+end
+
 local function CreateSlot(parent)
     local row = CreateFrame("Button", nil, parent)
     row:SetSize(CONTENT_WIDTH, ROW_HEIGHT)
@@ -350,7 +486,7 @@ local function CreateSlot(parent)
 
     local bg = row:CreateTexture(nil, "BACKGROUND")
     bg:SetAllPoints()
-    bg:SetColorTexture(1, 1, 1, 0.05)
+    bg:SetColorTexture(0, 0, 0, 0)
     row.bg = bg
 
     local flash = row:CreateTexture(nil, "OVERLAY")
@@ -361,12 +497,12 @@ local function CreateSlot(parent)
     local ag = flash:CreateAnimationGroup()
     local a1 = ag:CreateAnimation("Alpha")
     a1:SetFromAlpha(0.0)
-    a1:SetToAlpha(0.75)
+    a1:SetToAlpha(0.55)
     a1:SetDuration(0.25)
     a1:SetOrder(1)
 
     local a2 = ag:CreateAnimation("Alpha")
-    a2:SetFromAlpha(0.75)
+    a2:SetFromAlpha(0.55)
     a2:SetToAlpha(0.0)
     a2:SetDuration(0.55)
     a2:SetOrder(2)
@@ -374,67 +510,130 @@ local function CreateSlot(parent)
 
     local highlight = row:CreateTexture(nil, "HIGHLIGHT")
     highlight:SetAllPoints()
-    highlight:SetColorTexture(0.3, 0.7, 1.0, 0.18)
+    highlight:SetColorTexture(1.0, 0.90, 0.55, 0.09)
     row.highlightTex = highlight
 
-    -- En solda saga dogru bakan mini yonlendirme oku butonu
-    local goBtn = CreateFrame("Button", nil, row)
-    goBtn:SetSize(16, 16)
-    goBtn:SetPoint("LEFT", row, "LEFT", 3, 0)
-    goBtn:SetMotionScriptsWhileDisabled(true)
-
-    local goIcon = goBtn:CreateTexture(nil, "ARTWORK")
-    goIcon:SetAllPoints()
-    goIcon:SetTexture("Interface\\Minimap\\MinimapArrow")
-    goIcon:SetDesaturated(true)
-    goIcon:SetRotation(-math.pi / 2) -- Saga bakan mini ok
-    goBtn.icon = goIcon
-
-    local goHl = goBtn:CreateTexture(nil, "HIGHLIGHT")
-    goHl:SetAllPoints()
-    goHl:SetTexture("Interface\\Buttons\\ButtonHilight-Square")
-    goHl:SetBlendMode("ADD")
-
-    goBtn:SetScript("OnClick", function()
-        if ns:IsInCombat() then
-            ns:Print("Combat sirasinda UI degisikligi engellendi.")
-            return
-        end
-        if row.questID then
-            ns:ToggleQuestWaypoint(row.questID, row.fallbackLoc)
-        end
+    -- 1) En solda WoW'un kendi net gorev ikonu (? teslim / ! alinabilir / el-kilic aktif) -> Tiklayinca M haritasini acip pingler
+    local statusCircle = CreateFrame("Button", nil, row)
+    statusCircle:SetSize(16, 16)
+    statusCircle:SetPoint("TOPLEFT", row, "TOPLEFT", 2, -1)
+    local scIcon = statusCircle:CreateTexture(nil, "ARTWORK")
+    scIcon:SetAllPoints()
+    scIcon:SetTexture("Interface\\Cursor\\Attack")
+    statusCircle.icon = scIcon
+    local scHl = statusCircle:CreateTexture(nil, "HIGHLIGHT")
+    scHl:SetAllPoints()
+    scHl:SetTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+    scHl:SetBlendMode("ADD")
+    statusCircle:SetScript("OnClick", function()
+        OpenQuestOnWorldMap(row.questID, row.fallbackLoc)
     end)
-
-    goBtn:SetScript("OnEnter", function(selfBtn)
-        ShowQuestTooltip(selfBtn, row)
-    end)
-
-    goBtn:SetScript("OnLeave", function()
+    statusCircle:SetScript("OnEnter", function(selfBtn)
         if GameTooltip then
-            GameTooltip:Hide()
+            GameTooltip:SetOwner(selfBtn, "ANCHOR_LEFT")
+            GameTooltip:SetText(row.questTitle or "Gorev", 1, 0.85, 0.2)
+            GameTooltip:AddLine("Tikla: Haritayi ac ve gorevin yerini goster", 0.35, 1.0, 0.55)
+            GameTooltip:Show()
         end
     end)
+    statusCircle:SetScript("OnLeave", function()
+        if GameTooltip then GameTooltip:Hide() end
+    end)
+    row.statusCircle = statusCircle
 
-    row.goBtn = goBtn
+    -- 2a) Gorevin ozel kullanim esyasi ikonu (22x22 - savas disi guvenli kullanim butonu)
+    local itemBtn = CreateFrame("Button", nil, row, "SecureActionButtonTemplate,BackdropTemplate")
+    itemBtn:SetSize(22, 22)
+    itemBtn:SetPoint("TOPLEFT", row, "TOPLEFT", 20, -1)
+    itemBtn:SetBackdrop({
+        edgeFile = "Interface\\Buttons\\WHITE8X8",
+        edgeSize = 1,
+    })
+    itemBtn:SetBackdropBorderColor(0.55, 0.45, 0.25, 0.80)
+    local itemTex = itemBtn:CreateTexture(nil, "ARTWORK")
+    itemTex:SetPoint("TOPLEFT", 1, -1)
+    itemTex:SetPoint("BOTTOMRIGHT", -1, 1)
+    itemTex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    itemBtn.icon = itemTex
+    itemBtn:SetScript("OnEnter", function(selfBtn)
+        if GameTooltip and selfBtn.itemLink then
+            GameTooltip:SetOwner(selfBtn, "ANCHOR_LEFT")
+            pcall(GameTooltip.SetHyperlink, GameTooltip, selfBtn.itemLink)
+            GameTooltip:AddLine("Tikla: Gorev esyasini kullan", 0.35, 1.0, 0.50)
+            GameTooltip:Show()
+        end
+    end)
+    itemBtn:SetScript("OnLeave", function()
+        if GameTooltip then GameTooltip:Hide() end
+    end)
+    itemBtn:Hide()
+    row.itemBtn = itemBtn
 
+    -- 2b) Gorev esyasi yoksa kucuk kirmizi [-] daraltma kutusu
+    local minusBtn = CreateFrame("Button", nil, row, "BackdropTemplate")
+    minusBtn:SetSize(13, 13)
+    minusBtn:SetPoint("TOPLEFT", row, "TOPLEFT", 20, -3)
+    minusBtn:SetBackdrop({
+        bgFile = "Interface\\Buttons\\WHITE8X8",
+        edgeFile = "Interface\\Buttons\\WHITE8X8",
+        edgeSize = 1,
+        insets = { left = 1, right = 1, top = 1, bottom = 1 },
+    })
+    minusBtn:SetBackdropColor(0.35, 0.05, 0.05, 0.88)
+    minusBtn:SetBackdropBorderColor(0.65, 0.18, 0.15, 0.85)
+    local minusTxt = minusBtn:CreateFontString(nil, "OVERLAY")
+    minusTxt:SetFont("Fonts\\ARIALN.TTF", 10, "")
+    minusTxt:SetShadowColor(0, 0, 0, 1.0)
+    minusTxt:SetShadowOffset(1, -1)
+    minusTxt:SetPoint("CENTER", minusBtn, "CENTER", 0, 1)
+    minusTxt:SetTextColor(1.0, 0.82, 0.30)
+    minusTxt:SetText("-")
+    minusBtn.txt = minusTxt
+    minusBtn:SetScript("OnClick", function()
+        if row.questID then
+            collapsedQuests[row.questID] = not collapsedQuests[row.questID]
+            Nearby:ScanOnce()
+        end
+    end)
+    minusBtn:Hide()
+    row.minusBtn = minusBtn
+
+    -- 3) Gorev Basligi (Turkce karakter tam destekli ARIALN + yumusak golge, sert outline yok)
     local titleText = row:CreateFontString(nil, "OVERLAY")
     titleText:SetFont("Fonts\\ARIALN.TTF", 12, "")
-    titleText:SetShadowColor(0, 0, 0, 1.0)
+    titleText:SetShadowColor(0, 0, 0, 0.95)
     titleText:SetShadowOffset(1, -1)
     titleText:SetTextColor(0.95, 0.96, 1.0)
-    titleText:SetPoint("LEFT", row, "LEFT", 22, 0)
-    titleText:SetPoint("RIGHT", row, "RIGHT", -56, 0)
+    titleText:SetPoint("TOPLEFT", row, "TOPLEFT", 38, -2)
+    titleText:SetPoint("TOPRIGHT", row, "TOPRIGHT", -6, -2)
     titleText:SetJustifyH("LEFT")
     titleText:SetWordWrap(false)
     row.titleText = titleText
 
+    -- Mesafe yazisi
     local distText = row:CreateFontString(nil, "OVERLAY")
-    distText:SetFont("Fonts\\ARIALN.TTF", 11, "")
-    distText:SetShadowColor(0, 0, 0, 1.0)
+    distText:SetFont("Fonts\\ARIALN.TTF", 10, "")
+    distText:SetShadowColor(0, 0, 0, 0.95)
     distText:SetShadowOffset(1, -1)
-    distText:SetPoint("RIGHT", row, "RIGHT", -5, 0)
+    distText:SetPoint("TOPRIGHT", row, "TOPRIGHT", -4, -3)
     distText:SetJustifyH("RIGHT")
     row.distText = distText
+
+    -- 4) Gorev altindaki girintili hedef satirlari (Turkce karakter tam destekli)
+    row.objLines = {}
+    for k = 1, MAX_OBJECTIVE_SUBLINES do
+        local ol = row:CreateFontString(nil, "OVERLAY")
+        ol:SetFont("Fonts\\ARIALN.TTF", 11, "")
+        ol:SetShadowColor(0, 0, 0, 0.95)
+        ol:SetShadowOffset(1, -1)
+        ol:SetTextColor(0.92, 0.92, 0.88)
+        ol:SetPoint("TOPLEFT", row, "TOPLEFT", 46, -(17 + (k - 1) * 14))
+        ol:SetPoint("TOPRIGHT", row, "TOPRIGHT", -6, -(17 + (k - 1) * 14))
+        ol:SetJustifyH("LEFT")
+        ol:SetWordWrap(false)
+        ol:Hide()
+        row.objLines[k] = ol
+    end
 
     row:SetScript("OnClick", function(selfRow, button)
         if selfRow.isGroupHeader then
@@ -901,16 +1100,54 @@ local function CreateNearbyFrame()
     end)
     f.nextBtn = nextBtn
 
+    -- Ustte TR / EN gorev dili secici butonu
+    local langBtn = CreateFrame("Button", nil, f)
+    langBtn:SetSize(28, 16)
+    langBtn:SetPoint("RIGHT", nextBtn, "LEFT", -4, 0)
+    local langBg = langBtn:CreateTexture(nil, "BACKGROUND")
+    langBg:SetAllPoints()
+    langBg:SetColorTexture(0.14, 0.22, 0.36, 0.42)
+    langBtn.bg = langBg
+    local langHl = langBtn:CreateTexture(nil, "HIGHLIGHT")
+    langHl:SetAllPoints()
+    langHl:SetColorTexture(0.35, 0.72, 1.0, 0.28)
+    local langTxt = langBtn:CreateFontString(nil, "OVERLAY")
+    langTxt:SetFont("Fonts\\ARIALN.TTF", 10, "")
+    langTxt:SetShadowColor(0, 0, 0, 1.0)
+    langTxt:SetShadowOffset(1, -1)
+    langTxt:SetAllPoints()
+    langTxt:SetText("TR")
+    langTxt:SetTextColor(1.0, 0.86, 0.30)
+    f.langTxt = langTxt
+    f.langBtn = langBtn
+    langBtn:SetScript("OnClick", function()
+        if not ns.db then return end
+        ns.db.questLang = (ns.db.questLang == "en") and "tr" or "en"
+        ns:FireCallback("CONFIG_CHANGED")
+        Nearby:ScanOnce()
+    end)
+    langBtn:SetScript("OnEnter", function(selfBtn)
+        if GameTooltip then
+            GameTooltip:SetOwner(selfBtn, "ANCHOR_TOP")
+            GameTooltip:SetText("Gorev Dili (TR / EN)", 1, 0.85, 0.2)
+            GameTooltip:AddLine("Tikla: Gorev basliklarini Turkce / Ingilizce degistir", 0.82, 0.88, 0.96)
+            GameTooltip:Show()
+        end
+    end)
+    langBtn:SetScript("OnLeave", function()
+        if GameTooltip then GameTooltip:Hide() end
+    end)
+
     local radiusLabel = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    radiusLabel:SetPoint("RIGHT", nextBtn, "LEFT", -6, 0)
+    radiusLabel:SetPoint("RIGHT", langBtn, "LEFT", -6, 0)
     f.radiusLabel = radiusLabel
 
-    CreateStatusBar(f)
+    -- XP / Level status bar kaldirildi (temiz gorev alani)
 
     -- Faz 4: Hizli arama / filtre kutusu
     local searchHolder = CreateFrame("Frame", nil, f)
-    searchHolder:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -(HEADER_HEIGHT + STATUS_BAR_HEIGHT + 5))
-    searchHolder:SetPoint("TOPRIGHT", f, "TOPRIGHT", -8, -(HEADER_HEIGHT + STATUS_BAR_HEIGHT + 5))
+    searchHolder:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -(HEADER_HEIGHT + 4))
+    searchHolder:SetPoint("TOPRIGHT", f, "TOPRIGHT", -8, -(HEADER_HEIGHT + 4))
     searchHolder:SetHeight(SEARCH_BAR_HEIGHT)
     local sBg = searchHolder:CreateTexture(nil, "BACKGROUND")
     sBg:SetAllPoints()
@@ -965,7 +1202,7 @@ local function CreateNearbyFrame()
     searchEditBox = sBox
 
     scrollFrame = CreateFrame("ScrollFrame", "QuestGoToZNearbyScrollFrame", f)
-    scrollFrame:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -(HEADER_HEIGHT + STATUS_BAR_HEIGHT + SEARCH_BAR_HEIGHT + 9))
+    scrollFrame:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -(HEADER_HEIGHT + SEARCH_BAR_HEIGHT + 8))
     scrollFrame:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -8, 16)
     scrollFrame:EnableMouseWheel(true)
     scrollFrame:SetScript("OnMouseWheel", function(selfScroll, delta)
@@ -1324,6 +1561,8 @@ local function CollectZoneGroupedQuests(playerMapID, px, py, mapWidth, mapHeight
 
         local isMain = ns:IsMainQuest(questID, rawQuestInfo, qMapID or playerMapID)
 
+        local spLink, spIcon = GetQuestSpecialItem(questID)
+
         local entry = {
             questID = questID,
             title = title,
@@ -1339,7 +1578,10 @@ local function CollectZoneGroupedQuests(playerMapID, px, py, mapWidth, mapHeight
             isNearby = isNearby,
             zoneName = zoneName,
             isInCurrentZone = isInCurrentZone,
+            questLevel = questLevel,
             levelTag = FormatQuestLevelTag(questLevel),
+            specialItemLink = spLink,
+            specialItemIcon = spIcon,
             difficultyTag = ns.Comfort and ns.Comfort:GetQuestDifficultyTag(questID, suggestedGroup) or nil,
             isDroppable = ns.Comfort and ns.Comfort:IsQuestDroppable(questID, dist, isInCurrentZone, groupType == "completed") or false,
         }
@@ -1558,35 +1800,66 @@ local function CollectZoneGroupedQuests(playerMapID, px, py, mapWidth, mapHeight
         end
     end
 
-    -- 3) Kalan mevcut bolge gorevleri (tekrarsiz)
+    -- 0) Yakindaki Yuksek XP'li Alinabilir Gorevler ("Bu gorevi al!")
+    if playerMapID and mapWidth and type(ns.GetNearbyHighXPQuests) == "function" then
+        local highXP = ns:GetNearbyHighXPQuests(playerMapID, px, py, mapWidth, mapHeight, math.max(260, radius))
+        if #highXP > 0 then
+            local recItems = {}
+            for i = 1, math.min(#highXP, 4) do
+                local hq = highXP[i]
+                if not shownQuestIDs[hq.questID] then
+                    shownQuestIDs[hq.questID] = true
+                    table.insert(recItems, {
+                        questID = hq.questID,
+                        title = hq.title,
+                        groupType = "available",
+                        isMain = false,
+                        isComplete = false,
+                        isAvailable = true,
+                        isHighXP = true,
+                        rewardXP = hq.xp,
+                        npcName = hq.npcName,
+                        mapID = hq.mapID,
+                        x = hq.x,
+                        y = hq.y,
+                        dist = hq.dist,
+                        hasLocation = true,
+                        isNearby = true,
+                        zoneName = currentZoneName,
+                        isInCurrentZone = true,
+                        questLevel = hq.questLevel,
+                    })
+                end
+            end
+            if #recItems > 0 then
+                table.insert(sections, {
+                    key = "nearby_high_xp",
+                    label = "Bu Gorevleri Al! (Yuksek XP)",
+                    color = "|cffffd233",
+                    bgR = 0.0, bgG = 0.0, bgB = 0.0,
+                    items = recItems,
+                })
+            end
+        end
+    end
+
+    -- 3) Bulunulan sehir/bolgedeki tum gorevleri TEK baslik (orn. "Westfall") altinda topla
+    -- Once tamamlananlar (yesil), sonra ana gorevler, sonra yan gorevler
     local remCompleted = TakeUniqueItems(currentZoneGroups.completed)
-    if #remCompleted > 0 then
-        table.insert(sections, {
-            key = "cur_completed",
-            label = currentZoneName .. " - Tamamlanan",
-            color = "|cff33ff66",
-            bgR = 0.08, bgG = 0.25, bgB = 0.12,
-            items = remCompleted,
-        })
-    end
     local remMain = TakeUniqueItems(currentZoneGroups.main)
-    if #remMain > 0 then
-        table.insert(sections, {
-            key = "cur_main",
-            label = currentZoneName .. " - Ana Gorevler",
-            color = "|cffff9e22",
-            bgR = 0.30, bgG = 0.16, bgB = 0.04,
-            items = remMain,
-        })
-    end
     local remSide = TakeUniqueItems(currentZoneGroups.side)
-    if #remSide > 0 then
+    local curZoneAll = {}
+    for i = 1, #remCompleted do table.insert(curZoneAll, remCompleted[i]) end
+    for i = 1, #remMain do table.insert(curZoneAll, remMain[i]) end
+    for i = 1, #remSide do table.insert(curZoneAll, remSide[i]) end
+
+    if #curZoneAll > 0 then
         table.insert(sections, {
-            key = "cur_side",
-            label = currentZoneName .. " - Yan Gorevler",
-            color = "|cffffd955",
-            bgR = 0.22, bgG = 0.19, bgB = 0.06,
-            items = remSide,
+            key = "cur_zone_" .. currentZoneName,
+            label = currentZoneName,
+            color = "|cfff5e6c0",
+            bgR = 0.0, bgG = 0.0, bgB = 0.0,
+            items = curZoneAll,
         })
     end
     local remAvail = TakeUniqueItems(currentZoneGroups.available)
@@ -1685,7 +1958,15 @@ function Nearby:ScanOnce()
         return
     end
 
-    self:UpdateStatusBar()
+    if nearbyFrame.langTxt then
+        local isEN = (db.questLang == "en")
+        nearbyFrame.langTxt:SetText(isEN and "EN" or "TR")
+        if isEN then
+            nearbyFrame.langTxt:SetTextColor(0.45, 0.86, 1.0)
+        else
+            nearbyFrame.langTxt:SetTextColor(1.0, 0.86, 0.30)
+        end
+    end
 
     if ns:IsInCombat() then
         return
@@ -1748,22 +2029,27 @@ function Nearby:ScanOnce()
         hSlot.groupKey = sec.key
         hSlot.questID = nil
         hSlot.fallbackLoc = nil
-        hSlot:SetHeight(GROUP_HEADER_HEIGHT)
+        hSlot:SetHeight(20)
         hSlot:ClearAllPoints()
         hSlot:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 0, -yCursor)
-        local alphaFactor = math.max(0.15, math.min(0.85, ((db.panelAlpha or 35) / 100) + 0.10))
-        hSlot.bg:SetColorTexture(sec.bgR, sec.bgG, sec.bgB, 0.12)
+        hSlot.bg:SetColorTexture(0, 0, 0, 0)
         hSlot.highlightTex:SetAlpha(0.25)
-        hSlot.goBtn:Hide()
+        hSlot.statusCircle:Hide()
+        hSlot.itemBtn:Hide()
+        hSlot.minusBtn:Hide()
+        for k = 1, MAX_OBJECTIVE_SUBLINES do hSlot.objLines[k]:Hide() end
+
         hSlot.titleText:ClearAllPoints()
-        hSlot.titleText:SetPoint("LEFT", hSlot, "LEFT", 6, 0)
-        hSlot.titleText:SetPoint("RIGHT", hSlot, "RIGHT", -6, 0)
-        local arrowMark = isCollapsed and "[+]" or "[-]"
-        hSlot.titleText:SetText(string.format("%s%s %s (%d)|r", sec.color, arrowMark, sec.label, #items))
+        hSlot.titleText:SetPoint("LEFT", hSlot, "LEFT", 2, 0)
+        hSlot.titleText:SetPoint("RIGHT", hSlot, "RIGHT", -4, 0)
+        hSlot.titleText:SetFont("Fonts\\ARIALN.TTF", 13, "")
+        hSlot.titleText:SetTextColor(0.96, 0.90, 0.75)
+        local plusSuffix = isCollapsed and " |cffd6c7a1+|r" or ""
+        hSlot.titleText:SetText(sec.label .. plusSuffix)
         hSlot.distText:SetText("")
         hSlot:Show()
 
-        yCursor = yCursor + GROUP_HEADER_HEIGHT + 2
+        yCursor = yCursor + 20
 
         if not isCollapsed then
             for i = 1, #items do
@@ -1792,76 +2078,144 @@ function Nearby:ScanOnce()
                     isTrainer = item.isTrainer,
                 } or nil
 
-                rSlot:SetHeight(ROW_HEIGHT)
-                rSlot:ClearAllPoints()
-                rSlot:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 0, -yCursor)
-
                 local isActiveTarget = (ns.activeQuestID == item.questID)
-                local rowAlpha = math.max(0.12, math.min(0.70, ((db.panelAlpha or 35) / 100) * 0.70))
                 if isActiveTarget then
-                    rSlot.bg:SetColorTexture(0.10, 0.38, 0.22, 0.28)
+                    rSlot.bg:SetColorTexture(0.10, 0.36, 0.20, 0.24)
                 else
                     rSlot.bg:SetColorTexture(0.0, 0.0, 0.0, 0.0)
                 end
                 rSlot.highlightTex:SetAlpha(1)
 
-                -- En solda saga dogru bakan mini ok butonu
-                rSlot.goBtn:Show()
-                if item.hasLocation then
-                    rSlot.goBtn:Enable()
-                    if isActiveTarget then
-                        rSlot.goBtn.icon:SetVertexColor(0.20, 1.0, 0.35, 1.0)
-                    elseif item.groupType == "trainer" then
-                        rSlot.goBtn.icon:SetVertexColor(0.95, 0.50, 1.0, 0.95)
-                    elseif item.isMain then
-                        rSlot.goBtn.icon:SetVertexColor(1.0, 0.58, 0.10, 1.0)
-                    elseif item.groupType == "completed" then
-                        rSlot.goBtn.icon:SetVertexColor(0.30, 1.0, 0.50, 0.95)
-                    elseif item.groupType == "available" then
-                        rSlot.goBtn.icon:SetVertexColor(0.25, 0.85, 1.0, 0.95)
-                    else
-                        rSlot.goBtn.icon:SetVertexColor(1.0, 0.85, 0.20, 0.95)
-                    end
+                -- 1) Sol net WoW gorev ikonu (? teslim / ! alinabilir / el-kilic aktif)
+                rSlot.statusCircle:Show()
+                if item.isComplete then
+                    rSlot.statusCircle.icon:SetTexture("Interface\\GossipFrame\\ActiveQuestIcon")
+                    rSlot.statusCircle.icon:SetVertexColor(1.0, 1.0, 1.0, 1.0)
+                elseif item.isAvailable then
+                    rSlot.statusCircle.icon:SetTexture("Interface\\GossipFrame\\AvailableQuestIcon")
+                    rSlot.statusCircle.icon:SetVertexColor(1.0, 1.0, 1.0, 1.0)
                 else
-                    rSlot.goBtn:Disable()
-                    rSlot.goBtn.icon:SetVertexColor(0.45, 0.45, 0.45, 0.50)
+                    local isLoot = false
+                    if ns:IsSafeNumber(item.questID) and item.questID > 0 then
+                        local okObj, objs = ns:TrySafeC("C_QuestLog", "GetQuestObjectives", item.questID)
+                        if okObj and type(objs) == "table" then
+                            for oi = 1, #objs do
+                                local o = objs[oi]
+                                if type(o) == "table" and not o.finished and (o.type == "item" or o.type == "object") then
+                                    isLoot = true
+                                    break
+                                end
+                            end
+                        end
+                    end
+                    rSlot.statusCircle.icon:SetTexture(isLoot and "Interface\\Cursor\\Pickup" or "Interface\\Cursor\\Attack")
+                    rSlot.statusCircle.icon:SetVertexColor(1.0, 1.0, 1.0, 1.0)
                 end
 
+                -- 2) Gorev esyasi ikonu (22x22) VEYA kucuk kirmizi [-] kutusu
+                local hasSpecialItem = (item.specialItemLink and item.specialItemIcon) and true or false
+                if hasSpecialItem then
+                    rSlot.minusBtn:Hide()
+                    rSlot.itemBtn.itemLink = item.specialItemLink
+                    rSlot.itemBtn.icon:SetTexture(item.specialItemIcon)
+                    local itemID = item.specialItemLink:match("item:(%d+)")
+                    if itemID then
+                        rSlot.itemBtn:SetAttribute("type", "item")
+                        rSlot.itemBtn:SetAttribute("item", "item:" .. itemID)
+                    end
+                    rSlot.itemBtn:Show()
+                else
+                    rSlot.itemBtn:Hide()
+                    rSlot.minusBtn.txt:SetText(collapsedQuests[item.questID] and "+" or "-")
+                    rSlot.minusBtn:Show()
+                end
+
+                -- 3) Baslik: [Lv] [Grup/Zindan] Gorev Adi (Tamamlananlar YESIL, digerleri zorluk renginde)
+                local titleLeftX = hasSpecialItem and 46 or 38
                 rSlot.titleText:ClearAllPoints()
-                rSlot.titleText:SetPoint("LEFT", rSlot, "LEFT", 22, 0)
-                rSlot.titleText:SetPoint("RIGHT", rSlot, "RIGHT", -56, 0)
-                local statusPrefix = ""
-                if item.isMain then
-                    statusPrefix = "|cffff9e22[ANA]|r "
-                end
-                if item.levelTag then
-                    statusPrefix = statusPrefix .. item.levelTag .. " "
-                end
-                if not item.isInCurrentZone and item.isComplete then
-                    statusPrefix = statusPrefix .. "|cff33ff66[Teslim]|r "
-                end
-                if item.difficultyTag then
-                    statusPrefix = statusPrefix .. "|cffff4444" .. item.difficultyTag .. "|r "
-                end
-                local dropSuffix = item.isDroppable and " |cff999999[Birakilabilir]|r" or ""
-                rSlot.titleText:SetText(statusPrefix .. item.title .. dropSuffix)
+                rSlot.titleText:SetPoint("TOPLEFT", rSlot, "TOPLEFT", titleLeftX, -2)
+                rSlot.titleText:SetPoint("TOPRIGHT", rSlot, "TOPRIGHT", -6, -2)
+                rSlot.titleText:SetFont("Fonts\\ARIALN.TTF", 12, "")
 
-                if item.dist then
-                    local r, gCol, b = ns:GetColorForDistance(item.dist)
-                    if item.dist >= 1000 then
-                        rSlot.distText:SetText(string.format("%.1f km", item.dist / 1000))
-                    else
-                        rSlot.distText:SetText(string.format("%d m", math.floor(item.dist + 0.5)))
-                    end
-                    rSlot.distText:SetTextColor(r, gCol, b)
-                elseif item.hasLocation then
-                    rSlot.distText:SetText("Harita")
-                    rSlot.distText:SetTextColor(0.65, 0.72, 0.85)
+                if item.isComplete then
+                    rSlot.titleText:SetTextColor(0.26, 0.98, 0.36)
                 else
-                    rSlot.distText:SetText("--")
-                    rSlot.distText:SetTextColor(0.5, 0.5, 0.5)
+                    local dr, dg, dbCol = GetQuestDifficultyRGB(item.questLevel)
+                    rSlot.titleText:SetTextColor(dr, dg, dbCol)
+                end
+                local lvPrefix = (ns:IsSafeNumber(item.questLevel) and item.questLevel > 0) and string.format("[%d] ", item.questLevel) or ""
+                local diffTag = (item.difficultyTag and item.difficultyTag ~= "") and ("|cffff7733" .. item.difficultyTag .. "|r ") or ""
+                rSlot.titleText:SetText(lvPrefix .. diffTag .. (item.title or ""))
+                rSlot.distText:SetText("")
+
+                -- 5) Alt satirlar: Gorev Tamamlandi! veya hedef ilerleme satirlari
+                local subLinesShown = 0
+                local subLeftX = hasSpecialItem and 48 or 42
+                if not collapsedQuests[item.questID] then
+                    if item.isComplete then
+                        subLinesShown = 1
+                        local ol = rSlot.objLines[1]
+                        ol:ClearAllPoints()
+                        ol:SetPoint("TOPLEFT", rSlot, "TOPLEFT", subLeftX, -17)
+                        ol:SetPoint("TOPRIGHT", rSlot, "TOPRIGHT", -22, -17)
+                        ol:SetTextColor(0.20, 0.95, 0.28)
+                        ol:SetText("Görev Tamamlandı!")
+                        ol:Show()
+                    elseif item.isAvailable then
+                        subLinesShown = 1
+                        local ol = rSlot.objLines[1]
+                        ol:ClearAllPoints()
+                        ol:SetPoint("TOPLEFT", rSlot, "TOPLEFT", subLeftX, -17)
+                        ol:SetPoint("TOPRIGHT", rSlot, "TOPRIGHT", -6, -17)
+                        if item.isHighXP and item.rewardXP then
+                            ol:SetTextColor(1.0, 0.86, 0.28)
+                            local npcSuffix = (item.npcName and item.npcName ~= "") and (" • " .. item.npcName) or ""
+                            ol:SetText(string.format("Bu görevi al! (+%d XP • %d m%s)", item.rewardXP, math.floor((item.dist or 0) + 0.5), npcSuffix))
+                        else
+                            ol:SetTextColor(0.45, 0.85, 1.0)
+                            if item.dist then
+                                ol:SetText(string.format("Alınabilir Görev (%d m)", math.floor(item.dist + 0.5)))
+                            else
+                                ol:SetText("Alınabilir Görev")
+                            end
+                        end
+                        ol:Show()
+                    elseif ns:IsSafeNumber(item.questID) and item.questID > 0 then
+                        local okObj, objectives = ns:TrySafeC("C_QuestLog", "GetQuestObjectives", item.questID)
+                        if okObj and type(objectives) == "table" then
+                            for oi = 1, #objectives do
+                                if subLinesShown >= MAX_OBJECTIVE_SUBLINES then break end
+                                local obj = objectives[oi]
+                                if type(obj) == "table" and ns:IsSafeString(obj.text) and obj.text ~= "" then
+                                    subLinesShown = subLinesShown + 1
+                                    local ol = rSlot.objLines[subLinesShown]
+                                    ol:ClearAllPoints()
+                                    ol:SetPoint("TOPLEFT", rSlot, "TOPLEFT", subLeftX, -(17 + (subLinesShown - 1) * 14))
+                                    ol:SetPoint("TOPRIGHT", rSlot, "TOPRIGHT", -22, -(17 + (subLinesShown - 1) * 14))
+                                    if obj.finished then
+                                        ol:SetTextColor(0.30, 0.95, 0.38)
+                                    else
+                                        ol:SetTextColor(0.92, 0.92, 0.90)
+                                    end
+                                    ol:SetText(obj.text)
+                                    ol:Show()
+                                end
+                            end
+                        end
+                    end
                 end
 
+                for k = subLinesShown + 1, MAX_OBJECTIVE_SUBLINES do
+                    rSlot.objLines[k]:Hide()
+                end
+
+                local calcHeight = 18 + subLinesShown * 14 + 3
+                if hasSpecialItem and calcHeight < 28 then
+                    calcHeight = 28
+                end
+                rSlot:SetHeight(calcHeight)
+                rSlot:ClearAllPoints()
+                rSlot:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 0, -yCursor)
                 rSlot:Show()
 
                 if item.isNearby and not notifiedQuests[item.questID] then
@@ -1869,7 +2223,7 @@ function Nearby:ScanOnce()
                     TriggerFirstApproachAlert(rSlot)
                 end
 
-                yCursor = yCursor + ROW_HEIGHT + 1
+                yCursor = yCursor + calcHeight + 2
             end
         end
 

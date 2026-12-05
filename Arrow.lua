@@ -8,6 +8,65 @@ local minimapOverlay = nil
 local worldMapGuide = nil
 local updateTicker = nil
 
+-- Modern nokta-yol ve Questie tarzi minimap ikon + NPC Ping durumu
+local MINIMAP_ROUTE_DOTS = 16
+local WORLDMAP_ROUTE_DOTS = 32
+local MAX_MINIMAP_SEGS = 40
+local MAX_WORLDMAP_SEGS = 72
+local MAX_MINIMAP_PINS = 36
+local minimapPins = {}
+local lastMinimapPinRefresh = 0
+local cachedMinimapPoints = nil
+local cachedMinimapMapID = nil
+
+local activePing = nil -- { mapID, x, y, title, kind, startedAt, duration }
+local PING_DURATION = 5.5
+
+-- Dairesel minimap sinirina segment kirpma (A* cok segmentli yollar disari tasmaz)
+local function ClipSegmentToCircle(x1, y1, x2, y2, R)
+    local dx, dy = x2 - x1, y2 - y1
+    local a = dx * dx + dy * dy
+    if a < 0.0001 then
+        if (x1 * x1 + y1 * y1) <= R * R then
+            return x1, y1, x2, y2
+        end
+        return nil
+    end
+    local b = 2 * (x1 * dx + y1 * dy)
+    local c = x1 * x1 + y1 * y1 - R * R
+    local disc = b * b - 4 * a * c
+    if disc < 0 then
+        return nil
+    end
+    local sq = math.sqrt(disc)
+    local t1 = (-b - sq) / (2 * a)
+    local t2 = (-b + sq) / (2 * a)
+    local tMin = math.max(0, t1)
+    local tMax = math.min(1, t2)
+    if tMin >= tMax then
+        return nil
+    end
+    return x1 + tMin * dx, y1 + tMin * dy, x1 + tMax * dx, y1 + tMax * dy
+end
+
+-- Cok segmentli polyline boyunca t in [0..1] konumunu ornekler
+local function SamplePolyline(pts, cumLens, totalLen, t)
+    if not pts or #pts < 2 or totalLen <= 0 then return nil, nil end
+    local targetD = t * totalLen
+    for i = 1, #pts - 1 do
+        local s0 = cumLens[i]
+        local s1 = cumLens[i + 1]
+        if targetD <= s1 or i == #pts - 1 then
+            local segLen = s1 - s0
+            local u = (segLen > 0.0001) and ((targetD - s0) / segLen) or 0
+            u = math.max(0, math.min(1, u))
+            return pts[i].x + (pts[i + 1].x - pts[i].x) * u,
+                   pts[i].y + (pts[i + 1].y - pts[i].y) * u
+        end
+    end
+    return pts[#pts].x, pts[#pts].y
+end
+
 -- C_Minimap.GetViewRadius yoksa kullanilacak yedek yaricaplar (yarda)
 local MINIMAP_RADIUS_OUTDOOR = { [0] = 233.33, [1] = 200.0, [2] = 166.67, [3] = 133.33, [4] = 100.0, [5] = 66.67 }
 local MINIMAP_RADIUS_INDOOR  = { [0] = 150.0,  [1] = 120.0, [2] = 90.0,   [3] = 60.0,   [4] = 40.0,  [5] = 25.0 }
@@ -69,19 +128,24 @@ local function CreateMinimapOverlay()
     f:SetFrameLevel((Minimap:GetFrameLevel() or 1) + 5)
     f:EnableMouse(false)
 
-    -- Koyu alt cizgi (kontrast icin)
-    local shadowLine = f:CreateLine(nil, "OVERLAY", nil, 1)
-    shadowLine:SetThickness(4.5)
-    shadowLine:SetColorTexture(0.0, 0.0, 0.0, 0.45)
-    shadowLine:Hide()
-    f.shadowLine = shadowLine
+    -- Cok segmentli A* yol cizgileri (koyu golge + parlak ana cizgi havuzu)
+    f.shadowLines = {}
+    f.guideLines = {}
+    for i = 1, MAX_MINIMAP_SEGS do
+        local sl = f:CreateLine(nil, "OVERLAY", nil, 1)
+        sl:SetThickness(5.6)
+        sl:SetColorTexture(0.0, 0.0, 0.0, 0.62)
+        sl:Hide()
+        f.shadowLines[i] = sl
 
-    -- Ana parlak yesil yon cizgisi
-    local guideLine = f:CreateLine(nil, "OVERLAY", nil, 2)
-    guideLine:SetThickness(2.4)
-    guideLine:SetColorTexture(0.20, 1.0, 0.48, 0.92)
-    guideLine:Hide()
-    f.guideLine = guideLine
+        local gl = f:CreateLine(nil, "OVERLAY", nil, 2)
+        gl:SetThickness(3.0)
+        gl:SetColorTexture(0.20, 1.0, 0.48, 0.86)
+        gl:Hide()
+        f.guideLines[i] = gl
+    end
+    f.shadowLine = f.shadowLines[1]
+    f.guideLine = f.guideLines[1]
 
     -- Cizginin ucundaki hedef halkasi
     local targetRing = f:CreateTexture(nil, "OVERLAY", nil, 3)
@@ -99,6 +163,143 @@ local function CreateMinimapOverlay()
     targetDot:Hide()
     f.targetDot = targetDot
 
+    -- Hareketli nokta-yol (Minimap uzerinde yon hissi veren parlayan noktalar)
+    f.routeDots = {}
+    for i = 1, MINIMAP_ROUTE_DOTS do
+        local d = f:CreateTexture(nil, "OVERLAY", nil, 3)
+        d:SetSize(5, 5)
+        d:SetTexture("Interface\\CHARACTERFRAME\\TempPortraitAlphaMask")
+        d:Hide()
+        f.routeDots[i] = d
+    end
+
+    -- Minimap NPC Ping halkalari (3 dalga)
+    f.pingRings = {}
+    for i = 1, 3 do
+        local pr = f:CreateTexture(nil, "OVERLAY", nil, 6)
+        pr:SetSize(18, 18)
+        pr:SetTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+        pr:SetBlendMode("ADD")
+        pr:Hide()
+        f.pingRings[i] = pr
+    end
+
+    -- Questie tarzi Minimap gorev ikonlari (hover tooltip + tikla yonlendir destekli buton havuzu)
+    for i = 1, MAX_MINIMAP_PINS do
+        local mp = CreateFrame("Button", nil, f)
+        mp:SetSize(14, 14)
+        mp:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+        local mTex = mp:CreateTexture(nil, "ARTWORK")
+        mTex:SetAllPoints()
+        mp.icon = mTex
+
+        mp:SetScript("OnEnter", function(selfPin)
+            if not GameTooltip or not selfPin.pinData then return end
+            local d = selfPin.pinData
+            GameTooltip:SetOwner(selfPin, "ANCHOR_LEFT")
+            local displayTitle = ns:GetQuestTitle(d.questID, d.title)
+            GameTooltip:SetText(displayTitle or ("Gorev #" .. tostring(d.questID)), 1, 0.85, 0.2)
+            if d.pinType == "completed" then
+                GameTooltip:AddLine("Durum: Tamamlandi (Teslim NPC'si)", 0.25, 1.0, 0.40)
+            elseif d.pinType == "available" then
+                GameTooltip:AddLine("Durum: Alinabilir Gorev (!)", 0.30, 0.85, 1.0)
+            else
+                if d.kind == "loot" then
+                    GameTooltip:AddLine("Tur: Toplama / Loot", 1.0, 0.84, 0.28)
+                elseif d.kind == "object" then
+                    GameTooltip:AddLine("Tur: Nesne / Etkilesim", 0.35, 0.88, 1.0)
+                else
+                    GameTooltip:AddLine("Tur: Mob Kesme", 1.0, 0.42, 0.35)
+                end
+                if ns:IsSafeString(d.subLabel) and d.subLabel ~= "" then
+                    GameTooltip:AddLine("Hedef: " .. d.subLabel, 1.0, 0.94, 0.72)
+                end
+                local okObj, objectives = ns:TrySafeC("C_QuestLog", "GetQuestObjectives", d.questID)
+                if okObj and type(objectives) == "table" then
+                    for oi = 1, math.min(#objectives, 4) do
+                        local obj = objectives[oi]
+                        if type(obj) == "table" and ns:IsSafeString(obj.text) and obj.text ~= "" then
+                            if obj.finished then
+                                GameTooltip:AddLine("- " .. obj.text, 0.35, 1.0, 0.4)
+                            else
+                                GameTooltip:AddLine("- " .. obj.text, 0.92, 0.92, 0.92)
+                            end
+                        end
+                    end
+                end
+            end
+
+            -- Grupta kimlerde var bilgisi (PartySync + Blizzard API)
+            if d.questID and d.questID > 0 then
+                local okGrp, inGroup = ns:SafeGlobal("IsInGroup")
+                if okGrp and inGroup then
+                    local shownHdr = false
+                    for pi = 1, 4 do
+                        local u = "party" .. pi
+                        local okEx, ex = ns:SafeGlobal("UnitExists", u)
+                        if okEx and ex then
+                            if not shownHdr then
+                                GameTooltip:AddLine(" ")
+                                GameTooltip:AddLine("Grupta Kimlerde Var:", 0.55, 0.86, 1.0)
+                                shownHdr = true
+                            end
+                            local okN, nm = ns:SafeGlobal("UnitName", u)
+                            local safeN = (okN and ns:IsSafeString(nm)) and nm or u
+                            local cr, cg, cb = 0.85, 0.90, 1.0
+                            local okC, _, cls = ns:SafeGlobal("UnitClass", u)
+                            if okC and ns:IsSafeString(cls) and _G.RAID_CLASS_COLORS and _G.RAID_CLASS_COLORS[cls] then
+                                local c = _G.RAID_CLASS_COLORS[cls]
+                                cr, cg, cb = c.r, c.g, c.b
+                            end
+                            local onQ = false
+                            local okOn, rOn = ns:TrySafeC("C_QuestLog", "IsUnitOnQuest", u, d.questID)
+                            if okOn and rOn == true then
+                                onQ = true
+                            else
+                                local okOn2, rOn2 = ns:SafeGlobal("IsUnitOnQuestByQuestID", d.questID, u)
+                                if okOn2 and rOn2 == true then onQ = true end
+                            end
+                            GameTooltip:AddDoubleLine("  " .. safeN, onQ and "Bu gorevde" or "Gorev yok", cr, cg, cb, onQ and 0.30 or 0.58, onQ and 1.0 or 0.62, onQ and 0.45 or 0.68)
+                        end
+                    end
+                end
+            end
+
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Sol tik: Yol goster  |  Sag tik: Pingle", 0.72, 0.80, 0.90)
+            GameTooltip:Show()
+        end)
+
+        mp:SetScript("OnLeave", function()
+            if GameTooltip then GameTooltip:Hide() end
+        end)
+
+        mp:SetScript("OnClick", function(selfPin, button)
+            if ns:IsInCombat() or not selfPin.pinData then return end
+            local d = selfPin.pinData
+            local locData = {
+                questID = d.questID,
+                mapID = d.mapID,
+                x = d.x,
+                y = d.y,
+                title = d.title,
+                zoneName = ns:GetMapName(d.mapID),
+                isComplete = (d.pinType == "completed"),
+                isAvailable = (d.pinType == "available"),
+            }
+            if button == "RightButton" then
+                if type(ns.PingQuestNPC) == "function" then
+                    ns:PingQuestNPC(locData, d.pinType == "completed" and "turnin" or (d.pinType == "available" and "available" or "quest"))
+                end
+                return
+            end
+            ns:ToggleQuestWaypoint(d.questID, locData)
+        end)
+
+        mp:Hide()
+        minimapPins[i] = mp
+    end
+
     minimapOverlay = f
     return f
 end
@@ -107,15 +308,37 @@ local function HideMinimapGuide()
     if not minimapOverlay then
         return
     end
-    minimapOverlay.shadowLine:Hide()
-    minimapOverlay.guideLine:Hide()
+    if minimapOverlay.shadowLines then
+        for i = 1, #minimapOverlay.shadowLines do
+            minimapOverlay.shadowLines[i]:Hide()
+            minimapOverlay.guideLines[i]:Hide()
+        end
+    end
     minimapOverlay.targetRing:Hide()
     minimapOverlay.targetDot:Hide()
+    if minimapOverlay.routeDots then
+        for i = 1, #minimapOverlay.routeDots do
+            minimapOverlay.routeDots[i]:Hide()
+        end
+    end
 end
 
--- Minimap uzerinde oyuncudan hedefe yon cizgisi cizer
--- Ayni haritada YESIL, baska haritadaki goreve/cikisa giderken MAVI renk kullanir.
-local function UpdateMinimapGuide(dxYards, dyYards, facing, isCrossMap)
+local function HideMinimapPins()
+    for i = 1, #minimapPins do
+        minimapPins[i]:Hide()
+    end
+end
+
+local function HideMinimapPing()
+    if minimapOverlay and minimapOverlay.pingRings then
+        for i = 1, #minimapOverlay.pingRings do
+            minimapOverlay.pingRings[i]:Hide()
+        end
+    end
+end
+
+-- Minimap uzerinde oyuncudan hedefe A* en kisa yol (cok segmentli) veya duz yon cizgisi cizer
+local function UpdateMinimapGuide(playerMapID, px, py, mapWidth, mapHeight, dxYards, dyYards, facing, isCrossMap, roadPts)
     if not minimapOverlay then
         CreateMinimapOverlay()
     end
@@ -133,61 +356,225 @@ local function UpdateMinimapGuide(dxYards, dyYards, facing, isCrossMap)
         return
     end
 
-    -- Donen minimap (rotateMinimap=1) ayari aciksa vektoru oyuncu acisina gore dondur
-    local vx, vy = dxYards, dyYards
     local okRot, rotCvar = ns:SafeGlobal("GetCVar", "rotateMinimap")
-    if okRot and rotCvar == "1" and ns:IsSafeNumber(facing) then
-        local c = math.cos(-facing)
-        local s = math.sin(-facing)
-        vx = dxYards * c - dyYards * s
-        vy = dxYards * s + dyYards * c
-    end
-
+    local doRotate = (okRot and rotCvar == "1" and ns:IsSafeNumber(facing))
+    local cosF = doRotate and math.cos(-facing) or 1
+    local sinF = doRotate and math.sin(-facing) or 0
     local scale = pixelRadius / viewRadius
-    local mx = vx * scale
-    local my = vy * scale
-    local pixDist = math.sqrt(mx * mx + my * my)
 
-    -- Hedef minimap disindaysa cizgiyi dairesel minimap kenarina kelepcele
-    if pixDist > pixelRadius then
-        local ratio = pixelRadius / pixDist
-        mx = mx * ratio
-        my = my * ratio
+    local function ToMinimapXY(dxY, dyY)
+        local vx, vy = dxY, dyY
+        if doRotate then
+            vx = dxY * cosF - dyY * sinF
+            vy = dxY * sinF + dyY * cosF
+        end
+        return vx * scale, vy * scale
     end
 
-    -- Oyuncunun tam ustundeyse cizgiyi gizle
-    if pixDist < 4 then
+    local lr, lg, lb
+    if isCrossMap then
+        lr, lg, lb = 0.25, 0.72, 1.0
+    elseif ns.activeTarget and ns.activeTarget.isAvailable then
+        lr, lg, lb = 1.0, 0.84, 0.22
+    else
+        lr, lg, lb = 0.22, 1.0, 0.50
+    end
+
+    -- Minimap piksel koordinatlarinda kirpilmis polyline segmentlerini olustur
+    local clippedSegs = {}
+    local rawPts = {}
+
+    if roadPts and #roadPts >= 2 and px and py and mapWidth and mapHeight and mapWidth > 0 and mapHeight > 0 then
+        for i = 1, #roadPts do
+            local mx, my = ToMinimapXY((roadPts[i].x - px) * mapWidth, (py - roadPts[i].y) * mapHeight)
+            rawPts[i] = { x = mx, y = my }
+        end
+    else
+        local mx, my = ToMinimapXY(dxYards, dyYards)
+        rawPts[1] = { x = 0, y = 0 }
+        rawPts[2] = { x = mx, y = my }
+    end
+
+    local totalClipLen = 0
+    local dotPts = {}
+    local dotCum = {}
+
+    for i = 1, #rawPts - 1 do
+        local p1, p2 = rawPts[i], rawPts[i + 1]
+        local cx1, cy1, cx2, cy2 = ClipSegmentToCircle(p1.x, p1.y, p2.x, p2.y, pixelRadius)
+        if cx1 then
+            local segLen = math.sqrt((cx2 - cx1) * (cx2 - cx1) + (cy2 - cy1) * (cy2 - cy1))
+            if segLen >= 2 then
+                table.insert(clippedSegs, { x1 = cx1, y1 = cy1, x2 = cx2, y2 = cy2 })
+                if #dotPts == 0 then
+                    dotPts[1] = { x = cx1, y = cy1 }
+                    dotCum[1] = 0
+                end
+                totalClipLen = totalClipLen + segLen
+                dotPts[#dotPts + 1] = { x = cx2, y = cy2 }
+                dotCum[#dotCum + 1] = totalClipLen
+                if #clippedSegs >= MAX_MINIMAP_SEGS then break end
+            end
+        end
+    end
+
+    if #clippedSegs == 0 or totalClipLen < 4 then
         HideMinimapGuide()
         return
     end
 
-    if isCrossMap then
-        -- Bulunulan harita disindaki goreve giden yol: MAVI
-        minimapOverlay.guideLine:SetColorTexture(0.22, 0.66, 1.0, 0.95)
-        minimapOverlay.targetRing:SetVertexColor(0.25, 0.72, 1.0, 0.95)
-        minimapOverlay.targetDot:SetColorTexture(0.35, 0.78, 1.0, 1.0)
-    else
-        -- Ayni haritadaki goreve giden yol: YESIL
-        minimapOverlay.guideLine:SetColorTexture(0.20, 1.0, 0.48, 0.92)
-        minimapOverlay.targetRing:SetVertexColor(0.25, 1.0, 0.55, 0.95)
-        minimapOverlay.targetDot:SetColorTexture(0.30, 1.0, 0.55, 1.0)
+    for i = 1, MAX_MINIMAP_SEGS do
+        local seg = clippedSegs[i]
+        local sl = minimapOverlay.shadowLines[i]
+        local gl = minimapOverlay.guideLines[i]
+        if seg then
+            sl:SetStartPoint("CENTER", Minimap, seg.x1, seg.y1)
+            sl:SetEndPoint("CENTER", Minimap, seg.x2, seg.y2)
+            sl:Show()
+
+            gl:SetColorTexture(lr, lg, lb, 0.85)
+            gl:SetStartPoint("CENTER", Minimap, seg.x1, seg.y1)
+            gl:SetEndPoint("CENTER", Minimap, seg.x2, seg.y2)
+            gl:Show()
+        else
+            sl:Hide()
+            gl:Hide()
+        end
     end
 
-    minimapOverlay.shadowLine:SetStartPoint("CENTER", Minimap, 0, 0)
-    minimapOverlay.shadowLine:SetEndPoint("CENTER", Minimap, mx, my)
-    minimapOverlay.shadowLine:Show()
+    -- Hareketli parlayan noktalar A* yolunun kivrimlari boyunca akar
+    local now = (type(GetTime) == "function") and GetTime() or 0
+    local phase = (now * 0.85) % 1.0
+    local dotCount = math.max(3, math.min(MINIMAP_ROUTE_DOTS, math.floor(totalClipLen / 10)))
+    for i = 1, MINIMAP_ROUTE_DOTS do
+        local d = minimapOverlay.routeDots[i]
+        if i <= dotCount then
+            local t = ((i - 1 + phase) / dotCount)
+            if t > 0.06 and t < 0.96 then
+                local sx, sy = SamplePolyline(dotPts, dotCum, totalClipLen, t)
+                if sx then
+                    d:ClearAllPoints()
+                    d:SetPoint("CENTER", Minimap, "CENTER", sx, sy)
+                    d:SetVertexColor(math.min(1, lr + 0.18), math.min(1, lg + 0.18), math.min(1, lb + 0.18), 0.96)
+                    d:Show()
+                else
+                    d:Hide()
+                end
+            else
+                d:Hide()
+            end
+        else
+            d:Hide()
+        end
+    end
 
-    minimapOverlay.guideLine:SetStartPoint("CENTER", Minimap, 0, 0)
-    minimapOverlay.guideLine:SetEndPoint("CENTER", Minimap, mx, my)
-    minimapOverlay.guideLine:Show()
-
+    local lastSeg = clippedSegs[#clippedSegs]
+    minimapOverlay.targetRing:SetVertexColor(lr, lg, lb, 0.96)
     minimapOverlay.targetRing:ClearAllPoints()
-    minimapOverlay.targetRing:SetPoint("CENTER", Minimap, "CENTER", mx, my)
+    minimapOverlay.targetRing:SetPoint("CENTER", Minimap, "CENTER", lastSeg.x2, lastSeg.y2)
     minimapOverlay.targetRing:Show()
 
+    minimapOverlay.targetDot:SetColorTexture(lr, lg, lb, 1.0)
     minimapOverlay.targetDot:ClearAllPoints()
-    minimapOverlay.targetDot:SetPoint("CENTER", Minimap, "CENTER", mx, my)
+    minimapOverlay.targetDot:SetPoint("CENTER", Minimap, "CENTER", lastSeg.x2, lastSeg.y2)
     minimapOverlay.targetDot:Show()
+end
+
+-- Questie tarzi Minimap gorev ikonlarini (!, ?, kilic/el) gunceller
+local function UpdateMinimapQuestIcons(playerMapID, px, py, mapWidth, mapHeight, facing)
+    if not minimapOverlay then
+        CreateMinimapOverlay()
+    end
+    local db = ns.db or ns.DEFAULTS
+    if not minimapOverlay or not Minimap or not Minimap:IsShown() or db.enableQuestModule == false then
+        HideMinimapPins()
+        return
+    end
+    if not (playerMapID and px and py and mapWidth and mapHeight and mapWidth > 0 and mapHeight > 0) then
+        HideMinimapPins()
+        return
+    end
+
+    local now = (type(GetTime) == "function") and GetTime() or 0
+    if cachedMinimapMapID ~= playerMapID or (now - lastMinimapPinRefresh) >= 0.8 then
+        lastMinimapPinRefresh = now
+        cachedMinimapMapID = playerMapID
+        if ns.Waypoint and type(ns.Waypoint.CollectMapQuestPoints) == "function" then
+            cachedMinimapPoints = ns.Waypoint:CollectMapQuestPoints(playerMapID)
+        else
+            cachedMinimapPoints = nil
+        end
+    end
+
+    if not cachedMinimapPoints or #cachedMinimapPoints == 0 then
+        HideMinimapPins()
+        return
+    end
+
+    local viewRadius = GetMinimapViewRadius()
+    local mw = Minimap:GetWidth() or 140
+    local mh = Minimap:GetHeight() or 140
+    local pixelRadius = math.min(mw, mh) * 0.46
+    if viewRadius <= 0 or pixelRadius <= 0 then
+        HideMinimapPins()
+        return
+    end
+
+    local okRot, rotCvar = ns:SafeGlobal("GetCVar", "rotateMinimap")
+    local doRotate = (okRot and rotCvar == "1" and ns:IsSafeNumber(facing))
+    local cosF = doRotate and math.cos(-facing) or 1
+    local sinF = doRotate and math.sin(-facing) or 0
+    local scale = pixelRadius / viewRadius
+
+    local used = 0
+    for i = 1, #cachedMinimapPoints do
+        if used >= MAX_MINIMAP_PINS then break end
+        local pt = cachedMinimapPoints[i]
+        local dx = (pt.x - px) * mapWidth
+        local dy = (py - pt.y) * mapHeight
+        local vx, vy = dx, dy
+        if doRotate then
+            vx = dx * cosF - dy * sinF
+            vy = dx * sinF + dy * cosF
+        end
+        local mx = vx * scale
+        local my = vy * scale
+        local pDist = math.sqrt(mx * mx + my * my)
+        if pDist <= pixelRadius and pDist >= 5 then
+            used = used + 1
+            local pinBtn = minimapPins[used]
+            local tex = pinBtn.icon
+            pinBtn.pinData = pt
+            pinBtn:ClearAllPoints()
+            pinBtn:SetPoint("CENTER", Minimap, "CENTER", mx, my)
+            if pt.pinType == "completed" then
+                pinBtn:SetSize(15, 15)
+                tex:SetTexture("Interface\\GossipFrame\\ActiveQuestIcon")
+                tex:SetTexCoord(0, 1, 0, 1)
+                tex:SetVertexColor(1.0, 1.0, 1.0, 1.0)
+            elseif pt.pinType == "available" then
+                pinBtn:SetSize(14, 14)
+                tex:SetTexture("Interface\\GossipFrame\\AvailableQuestIcon")
+                tex:SetTexCoord(0, 1, 0, 1)
+                tex:SetVertexColor(1.0, 1.0, 1.0, 1.0)
+            else
+                pinBtn:SetSize(13, 13)
+                tex:SetTexCoord(0, 1, 0, 1)
+                tex:SetVertexColor(1.0, 1.0, 1.0, 1.0)
+                if pt.kind == "loot" or pt.kind == "object" then
+                    tex:SetTexture("Interface\\Cursor\\Pickup")
+                else
+                    tex:SetTexture("Interface\\Cursor\\Attack")
+                end
+            end
+            pinBtn:Show()
+        end
+    end
+
+    for i = used + 1, MAX_MINIMAP_PINS do
+        minimapPins[i].pinData = nil
+        minimapPins[i]:Hide()
+    end
 end
 
 -- =====================================================================
@@ -197,10 +584,27 @@ local function HideWorldMapGuide()
     if not worldMapGuide then
         return
     end
-    worldMapGuide.shadowLine:Hide()
-    worldMapGuide.guideLine:Hide()
+    if worldMapGuide.shadowLines then
+        for i = 1, #worldMapGuide.shadowLines do
+            worldMapGuide.shadowLines[i]:Hide()
+            worldMapGuide.guideLines[i]:Hide()
+        end
+    end
     worldMapGuide.targetRing:Hide()
     worldMapGuide.targetDot:Hide()
+    if worldMapGuide.routeDots then
+        for i = 1, #worldMapGuide.routeDots do
+            worldMapGuide.routeDots[i]:Hide()
+        end
+    end
+end
+
+local function HideWorldMapPing()
+    if worldMapGuide and worldMapGuide.pingRings then
+        for i = 1, #worldMapGuide.pingRings do
+            worldMapGuide.pingRings[i]:Hide()
+        end
+    end
 end
 
 local function EnsureWorldMapGuide(canvas)
@@ -213,20 +617,27 @@ local function EnsureWorldMapGuide(canvas)
         end
         local f = CreateFrame("Frame", "QuestGoToZWorldMapGuideLine", canvas)
         f:SetAllPoints(canvas)
-        f:SetFrameLevel((canvas:GetFrameLevel() or 1) + 24)
+        pcall(f.SetFrameLevel, f, math.max((canvas:GetFrameLevel() or 1) + 2100, 2100))
         f:EnableMouse(false)
+        f:Show()
 
-        local shadowLine = f:CreateLine(nil, "OVERLAY", nil, 1)
-        shadowLine:SetThickness(5.5)
-        shadowLine:SetColorTexture(0.0, 0.0, 0.0, 0.50)
-        shadowLine:Hide()
-        f.shadowLine = shadowLine
+        f.shadowLines = {}
+        f.guideLines = {}
+        for i = 1, MAX_WORLDMAP_SEGS do
+            local sl = f:CreateLine(nil, "OVERLAY", nil, 1)
+            sl:SetThickness(6.4)
+            sl:SetColorTexture(0.0, 0.0, 0.0, 0.62)
+            sl:Hide()
+            f.shadowLines[i] = sl
 
-        local guideLine = f:CreateLine(nil, "OVERLAY", nil, 2)
-        guideLine:SetThickness(3.0)
-        guideLine:SetColorTexture(0.20, 1.0, 0.48, 0.94)
-        guideLine:Hide()
-        f.guideLine = guideLine
+            local gl = f:CreateLine(nil, "OVERLAY", nil, 2)
+            gl:SetThickness(3.4)
+            gl:SetColorTexture(0.20, 1.0, 0.48, 0.86)
+            gl:Hide()
+            f.guideLines[i] = gl
+        end
+        f.shadowLine = f.shadowLines[1]
+        f.guideLine = f.guideLines[1]
 
         local targetRing = f:CreateTexture(nil, "OVERLAY", nil, 3)
         targetRing:SetSize(22, 22)
@@ -240,16 +651,40 @@ local function EnsureWorldMapGuide(canvas)
         targetDot:Hide()
         f.targetDot = targetDot
 
+        -- Dunya Haritasi (M) uzerinde hareketli parlayan nokta-yol
+        f.routeDots = {}
+        for i = 1, WORLDMAP_ROUTE_DOTS do
+            local d = f:CreateTexture(nil, "OVERLAY", nil, 3)
+            d:SetSize(6, 6)
+            d:SetTexture("Interface\\CHARACTERFRAME\\TempPortraitAlphaMask")
+            d:Hide()
+            f.routeDots[i] = d
+        end
+
+        -- Dunya Haritasi (M) NPC Ping halkalari (3 dalga)
+        f.pingRings = {}
+        for i = 1, 3 do
+            local pr = f:CreateTexture(nil, "OVERLAY", nil, 6)
+            pr:SetSize(24, 24)
+            pr:SetTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+            pr:SetBlendMode("ADD")
+            pr:Hide()
+            f.pingRings[i] = pr
+        end
+
         worldMapGuide = f
     elseif worldMapGuide:GetParent() ~= canvas and not ns:IsInCombat() then
         worldMapGuide:SetParent(canvas)
         worldMapGuide:SetAllPoints(canvas)
-        worldMapGuide:SetFrameLevel((canvas:GetFrameLevel() or 1) + 24)
+        pcall(worldMapGuide.SetFrameLevel, worldMapGuide, math.max((canvas:GetFrameLevel() or 1) + 2100, 2100))
+    end
+    if worldMapGuide and not worldMapGuide:IsShown() and not ns:IsInCombat() then
+        worldMapGuide:Show()
     end
     return worldMapGuide
 end
 
-local function UpdateWorldMapGuide(playerMapID, px, py, tx, ty, mapWidth, mapHeight, dxYards, dyYards, targetOnPlayerMap, isCrossMap)
+local function UpdateWorldMapGuide(playerMapID, px, py, tx, ty, mapWidth, mapHeight, dxYards, dyYards, targetOnPlayerMap, isCrossMap, roadPts)
     if not WorldMapFrame or not WorldMapFrame:IsShown() then
         HideWorldMapGuide()
         return
@@ -278,66 +713,239 @@ local function UpdateWorldMapGuide(playerMapID, px, py, tx, ty, mapWidth, mapHei
         return
     end
 
-    local endX, endY = tx, ty
-    if not targetOnPlayerMap then
-        -- Hedef baska haritada ve cikis noktasi yoksa, kita yonunu mevcut harita kenarina yansit
-        if mapWidth and mapHeight and mapWidth > 0 and mapHeight > 0 then
-            local rawX = px + (dxYards / mapWidth)
-            local rawY = py - (dyYards / mapHeight)
-            -- [0.02, 0.98] sinirlarina dogru boyunca kelepcele
-            local vx = rawX - px
-            local vy = rawY - py
-            local tMax = 1.0
-            if vx > 0 and (px + vx) > 0.98 then tMax = math.min(tMax, (0.98 - px) / vx) end
-            if vx < 0 and (px + vx) < 0.02 then tMax = math.min(tMax, (0.02 - px) / vx) end
-            if vy > 0 and (py + vy) > 0.98 then tMax = math.min(tMax, (0.98 - py) / vy) end
-            if vy < 0 and (py + vy) < 0.02 then tMax = math.min(tMax, (0.02 - py) / vy) end
-            endX = px + vx * tMax
-            endY = py + vy * tMax
-        else
+    local poly = {}
+    if targetOnPlayerMap and roadPts and #roadPts >= 2 then
+        for i = 1, #roadPts do
+            poly[i] = { x = roadPts[i].x * cw, y = -roadPts[i].y * ch }
+        end
+    else
+        local endX, endY = tx, ty
+        if not targetOnPlayerMap then
+            if mapWidth and mapHeight and mapWidth > 0 and mapHeight > 0 then
+                local rawX = px + (dxYards / mapWidth)
+                local rawY = py - (dyYards / mapHeight)
+                local vx = rawX - px
+                local vy = rawY - py
+                local tMax = 1.0
+                if vx > 0 and (px + vx) > 0.98 then tMax = math.min(tMax, (0.98 - px) / vx) end
+                if vx < 0 and (px + vx) < 0.02 then tMax = math.min(tMax, (0.02 - px) / vx) end
+                if vy > 0 and (py + vy) > 0.98 then tMax = math.min(tMax, (0.98 - py) / vy) end
+                if vy < 0 and (py + vy) < 0.02 then tMax = math.min(tMax, (0.02 - py) / vy) end
+                endX = px + vx * tMax
+                endY = py + vy * tMax
+            else
+                HideWorldMapGuide()
+                return
+            end
+        end
+        if not ns:IsSafeNumber(endX) or not ns:IsSafeNumber(endY) then
             HideWorldMapGuide()
             return
         end
+        poly[1] = { x = px * cw, y = -py * ch }
+        poly[2] = { x = endX * cw, y = -endY * ch }
     end
 
-    if not ns:IsSafeNumber(endX) or not ns:IsSafeNumber(endY) then
+    local cumLens = { 0 }
+    local totalLen = 0
+    for i = 1, #poly - 1 do
+        local d = math.sqrt((poly[i + 1].x - poly[i].x) ^ 2 + (poly[i + 1].y - poly[i].y) ^ 2)
+        totalLen = totalLen + d
+        cumLens[i + 1] = totalLen
+    end
+    if totalLen < 5 then
         HideWorldMapGuide()
         return
     end
 
-    local sx, sy = px * cw, -py * ch
-    local ex, ey = endX * cw, -endY * ch
-    local pixDist = math.sqrt((ex - sx) * (ex - sx) + (ey - sy) * (ey - sy))
-    if pixDist < 5 then
-        HideWorldMapGuide()
-        return
-    end
-
+    local lr, lg, lb
     if isCrossMap then
-        g.guideLine:SetColorTexture(0.22, 0.66, 1.0, 0.95)
-        g.targetRing:SetVertexColor(0.25, 0.72, 1.0, 0.95)
-        g.targetDot:SetColorTexture(0.35, 0.78, 1.0, 1.0)
+        lr, lg, lb = 0.25, 0.72, 1.0
+    elseif ns.activeTarget and ns.activeTarget.isAvailable then
+        lr, lg, lb = 1.0, 0.84, 0.22
     else
-        g.guideLine:SetColorTexture(0.20, 1.0, 0.48, 0.94)
-        g.targetRing:SetVertexColor(0.25, 1.0, 0.55, 0.95)
-        g.targetDot:SetColorTexture(0.30, 1.0, 0.55, 1.0)
+        lr, lg, lb = 0.22, 1.0, 0.50
     end
 
-    g.shadowLine:SetStartPoint("TOPLEFT", canvas, sx, sy)
-    g.shadowLine:SetEndPoint("TOPLEFT", canvas, ex, ey)
-    g.shadowLine:Show()
+    local segCount = math.min(#poly - 1, MAX_WORLDMAP_SEGS)
+    for i = 1, MAX_WORLDMAP_SEGS do
+        local sl = g.shadowLines[i]
+        local gl = g.guideLines[i]
+        if i <= segCount then
+            local p1, p2 = poly[i], poly[i + 1]
+            sl:SetStartPoint("TOPLEFT", g, p1.x, p1.y)
+            sl:SetEndPoint("TOPLEFT", g, p2.x, p2.y)
+            sl:Show()
 
-    g.guideLine:SetStartPoint("TOPLEFT", canvas, sx, sy)
-    g.guideLine:SetEndPoint("TOPLEFT", canvas, ex, ey)
-    g.guideLine:Show()
+            gl:SetColorTexture(lr, lg, lb, 0.85)
+            gl:SetStartPoint("TOPLEFT", g, p1.x, p1.y)
+            gl:SetEndPoint("TOPLEFT", g, p2.x, p2.y)
+            gl:Show()
+        else
+            sl:Hide()
+            gl:Hide()
+        end
+    end
 
+    -- Dunya Haritasinda A* yolu boyunca akan parlayan noktalar
+    local now = (type(GetTime) == "function") and GetTime() or 0
+    local phase = (now * 0.75) % 1.0
+    local dotCount = math.max(4, math.min(WORLDMAP_ROUTE_DOTS, math.floor(totalLen / 16)))
+    for i = 1, WORLDMAP_ROUTE_DOTS do
+        local d = g.routeDots[i]
+        if i <= dotCount then
+            local t = (i - 1 + phase) / dotCount
+            if t > 0.03 and t < 0.97 then
+                local sx, sy = SamplePolyline(poly, cumLens, totalLen, t)
+                if sx then
+                    d:ClearAllPoints()
+                    d:SetPoint("CENTER", canvas, "TOPLEFT", sx, sy)
+                    d:SetVertexColor(math.min(1, lr + 0.18), math.min(1, lg + 0.18), math.min(1, lb + 0.18), 0.96)
+                    d:Show()
+                else
+                    d:Hide()
+                end
+            else
+                d:Hide()
+            end
+        else
+            d:Hide()
+        end
+    end
+
+    local lastPt = poly[#poly]
+    g.targetRing:SetVertexColor(lr, lg, lb, 0.96)
     g.targetRing:ClearAllPoints()
-    g.targetRing:SetPoint("CENTER", canvas, "TOPLEFT", ex, ey)
+    g.targetRing:SetPoint("CENTER", canvas, "TOPLEFT", lastPt.x, lastPt.y)
     g.targetRing:Show()
 
+    g.targetDot:SetColorTexture(lr, lg, lb, 1.0)
     g.targetDot:ClearAllPoints()
-    g.targetDot:SetPoint("CENTER", canvas, "TOPLEFT", ex, ey)
+    g.targetDot:SetPoint("CENTER", canvas, "TOPLEFT", lastPt.x, lastPt.y)
     g.targetDot:Show()
+end
+
+-- =====================================================================
+-- Gorev Alma / Teslim NPC Ping Sistemi (Minimap + Dunya Haritasi M)
+-- =====================================================================
+function ns:PingQuestNPC(loc, kind)
+    if type(loc) ~= "table" or not self:IsSafeNumber(loc.mapID)
+        or not self:IsSafeNumber(loc.x) or not self:IsSafeNumber(loc.y) then
+        return
+    end
+    local now = (type(GetTime) == "function") and GetTime() or 0
+    activePing = {
+        mapID = loc.mapID,
+        x = loc.x,
+        y = loc.y,
+        title = loc.title or "NPC",
+        kind = kind or "quest",
+        startedAt = now,
+        duration = PING_DURATION,
+    }
+    -- Kisa ping sesi (Sessiz mod kapaliysa)
+    local soundID = (type(_G.SOUNDKIT) == "table" and _G.SOUNDKIT.MAP_PING) or 3175
+    if type(self.PlayAddonSound) == "function" then
+        self:PlayAddonSound(soundID)
+    end
+end
+
+local function UpdateNPCPingAnimations(playerMapID, px, py, mapWidth, mapHeight, facing)
+    if not activePing then
+        HideMinimapPing()
+        HideWorldMapPing()
+        return
+    end
+    local now = (type(GetTime) == "function") and GetTime() or 0
+    local elapsed = now - (activePing.startedAt or 0)
+    if elapsed < 0 or elapsed > (activePing.duration or PING_DURATION) then
+        activePing = nil
+        HideMinimapPing()
+        HideWorldMapPing()
+        return
+    end
+
+    local pr, pg, pb
+    if activePing.kind == "turnin" then
+        pr, pg, pb = 0.20, 1.0, 0.45 -- Teslim NPC: Parlak Yesil
+    elseif activePing.kind == "available" then
+        pr, pg, pb = 1.0, 0.85, 0.18 -- Gorev Alma NPC: Parlak Altin
+    else
+        pr, pg, pb = 0.30, 0.88, 1.0 -- Genel Ping: Camgobegi
+    end
+
+    -- 1) Minimap Ping Dalgalari
+    if minimapOverlay and minimapOverlay.pingRings and Minimap and Minimap:IsShown()
+        and playerMapID == activePing.mapID and px and py and mapWidth and mapHeight and mapWidth > 0 and mapHeight > 0 then
+        local viewRadius = GetMinimapViewRadius()
+        local mw = Minimap:GetWidth() or 140
+        local mh = Minimap:GetHeight() or 140
+        local pixelRadius = math.min(mw, mh) * 0.47
+        if viewRadius > 0 and pixelRadius > 0 then
+            local dx = (activePing.x - px) * mapWidth
+            local dy = (py - activePing.y) * mapHeight
+            local vx, vy = dx, dy
+            local okRot, rotCvar = ns:SafeGlobal("GetCVar", "rotateMinimap")
+            if okRot and rotCvar == "1" and ns:IsSafeNumber(facing) then
+                local c, s = math.cos(-facing), math.sin(-facing)
+                vx = dx * c - dy * s
+                vy = dx * s + dy * c
+            end
+            local scale = pixelRadius / viewRadius
+            local mx, my = vx * scale, vy * scale
+            local pDist = math.sqrt(mx * mx + my * my)
+            if pDist > pixelRadius then
+                local r = pixelRadius / pDist
+                mx, my = mx * r, my * r
+            end
+            for i = 1, 3 do
+                local ring = minimapOverlay.pingRings[i]
+                local wave = ((elapsed * 1.15) + (i - 1) * 0.33) % 1.0
+                local sz = 12 + wave * 34
+                local alpha = (1.0 - wave) * 0.95
+                ring:SetSize(sz, sz)
+                ring:SetVertexColor(pr, pg, pb, alpha)
+                ring:ClearAllPoints()
+                ring:SetPoint("CENTER", Minimap, "CENTER", mx, my)
+                ring:Show()
+            end
+        else
+            HideMinimapPing()
+        end
+    else
+        HideMinimapPing()
+    end
+
+    -- 2) Dunya Haritasi (M) Ping Dalgalari
+    if WorldMapFrame and WorldMapFrame:IsShown()
+        and type(WorldMapFrame.GetCanvas) == "function" and type(WorldMapFrame.GetMapID) == "function" then
+        local viewMapID = WorldMapFrame:GetMapID()
+        local canvas = WorldMapFrame:GetCanvas()
+        if viewMapID == activePing.mapID and canvas then
+            local g = EnsureWorldMapGuide(canvas)
+            local cw, ch = canvas:GetWidth() or 0, canvas:GetHeight() or 0
+            if g and g.pingRings and cw > 0 and ch > 0 then
+                local ex, ey = activePing.x * cw, -activePing.y * ch
+                for i = 1, 3 do
+                    local ring = g.pingRings[i]
+                    local wave = ((elapsed * 1.15) + (i - 1) * 0.33) % 1.0
+                    local sz = 16 + wave * 54
+                    local alpha = (1.0 - wave) * 0.95
+                    ring:SetSize(sz, sz)
+                    ring:SetVertexColor(pr, pg, pb, alpha)
+                    ring:ClearAllPoints()
+                    ring:SetPoint("CENTER", canvas, "TOPLEFT", ex, ey)
+                    ring:Show()
+                end
+            else
+                HideWorldMapPing()
+            end
+        else
+            HideWorldMapPing()
+        end
+    else
+        HideWorldMapPing()
+    end
 end
 
 -- Karakterin altinda sade, kutusuz, 3D derinlikli yon oku olusturur
@@ -521,12 +1129,9 @@ function Arrow:UpdateOnce()
 
     if ns.db and ns.db.enableQuestModule == false then
         HideAllGuidesSafely()
-        return
-    end
-
-    local target = ns.activeTarget
-    if not target then
-        HideAllGuidesSafely()
+        HideMinimapPins()
+        HideMinimapPing()
+        HideWorldMapPing()
         return
     end
 
@@ -534,12 +1139,28 @@ function Arrow:UpdateOnce()
     local playerMapID, px, py, mapWidth, mapHeight = ns:GetPlayerPosition()
     if not playerMapID or not mapWidth then
         HideAllGuidesSafely()
+        HideMinimapPins()
+        HideMinimapPing()
+        HideWorldMapPing()
         return
     end
 
     -- Oyuncu bakis acisi: instance vb. alanlarda nil donerse sessizce gizle
     local okFacing, facing = ns:SafeGlobal("GetPlayerFacing")
     if not okFacing or not ns:IsSafeNumber(facing) then
+        HideAllGuidesSafely()
+        HideMinimapPins()
+        HideMinimapPing()
+        HideWorldMapPing()
+        return
+    end
+
+    -- Questie tarzi Minimap gorev ikonlari + NPC Ping animasyonlari (aktif hedef olmasa bile calisir)
+    UpdateMinimapQuestIcons(playerMapID, px, py, mapWidth, mapHeight, facing)
+    UpdateNPCPingAnimations(playerMapID, px, py, mapWidth, mapHeight, facing)
+
+    local target = ns.activeTarget
+    if not target then
         HideAllGuidesSafely()
         return
     end
@@ -608,9 +1229,24 @@ function Arrow:UpdateOnce()
         dyYards = (py - ty) * mapHeight
     end
 
-    -- Minimap ve Dunya Haritasi (M) uzerinde hedefe yon cizgisini guncelle (ayni haritada YESIL, baska haritada MAVI)
-    UpdateMinimapGuide(dxYards, dyYards, facing, isCrossMap)
-    UpdateWorldMapGuide(playerMapID, px, py, tx, ty, mapWidth, mapHeight, dxYards, dyYards, targetOnPlayerMap, isCrossMap)
+    -- A* / NavEngine en kisa yol agi (gercek yol/kopru/bina etrafindan en kisa rota)
+    local roadPts = nil
+    local isRoadPath = false
+    if ns.RoadRouter and type(ns.RoadRouter.FindPath) == "function" then
+        local qTargetMap = targetOnPlayerMap and playerMapID or target.mapID
+        roadPts, isRoadPath = ns.RoadRouter:FindPath(playerMapID, px, py, tx, ty, mapWidth, mapHeight, qTargetMap)
+        -- Yol takip ediliyorsa 3D yon okunu siradaki yol donusune (roadPts[2]) cevir
+        if isRoadPath and roadPts and roadPts[2] then
+            local _, nextTurnAngle = ns:ComputeDistanceAndAngle(px, py, roadPts[2].x, roadPts[2].y, mapWidth, mapHeight)
+            if nextTurnAngle then
+                targetAngle = nextTurnAngle
+            end
+        end
+    end
+
+    -- Minimap ve Dunya Haritasi (M) uzerinde A* en kisa yol cizgisini guncelle
+    UpdateMinimapGuide(playerMapID, px, py, mapWidth, mapHeight, dxYards, dyYards, facing, isCrossMap, roadPts)
+    UpdateWorldMapGuide(playerMapID, px, py, tx, ty, mapWidth, mapHeight, dxYards, dyYards, targetOnPlayerMap or (roadPts ~= nil), isCrossMap, roadPts)
 
     -- Okun gorunurlugunu yalnizca combat disinda ac
     if not arrowFrame:IsShown() then
