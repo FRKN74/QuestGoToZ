@@ -850,6 +850,11 @@ local function RenderWorldMapPinTooltip(selfPin)
         GameTooltip:AddLine("Durum: Tamamlandi (Teslim NPC'si ?)", 0.25, 1.0, 0.40)
     elseif d.pinType == "available" then
         GameTooltip:AddLine("Durum: Alinabilir Gorev (!)", 0.30, 0.85, 1.0)
+    elseif d.pinType == "locked" then
+        GameTooltip:AddLine("Durum: Henuz Acik Degil (Kilitli !)", 0.78, 0.82, 0.92)
+        if ns:IsSafeString(d.subLabel) and d.subLabel ~= "" then
+            GameTooltip:AddLine("Kilit Sebebi: " .. d.subLabel, 1.0, 0.52, 0.45)
+        end
     else
         if d.kind == "loot" then
             GameTooltip:AddLine("Tur: Toplama / Loot", 1.0, 0.84, 0.28)
@@ -914,7 +919,7 @@ local function RenderWorldMapPinTooltip(selfPin)
         local coinStr = FormatCopper(money)
         if coinStr then
             GameTooltip:AddDoubleLine("  Para Odulu:", coinStr, 0.80, 0.86, 0.95, 1.0, 0.92, 0.55)
-        elseif d.pinType == "available" then
+        elseif d.pinType == "available" or d.pinType == "locked" then
             GameTooltip:AddDoubleLine("  Para Odulu:", "Gorev alindiginda gorunur", 0.80, 0.86, 0.95, 0.65, 0.70, 0.78)
         else
             GameTooltip:AddDoubleLine("  Para Odulu:", "Yok", 0.80, 0.86, 0.95, 0.60, 0.62, 0.68)
@@ -1564,6 +1569,129 @@ function Waypoint:CollectMapQuestPoints(mapID)
         end
     end
 
+    -- 4) QuestieDB uzerinden bolgedeki HENUZ ACIK OLMAYAN / ZINCIR gorevleri de haritada goster
+    local areaID = GetAreaIDForUiMap(mapID)
+    if areaID and type(_G.QuestDB) == "table" and type(_G.QuestDB.GetAllIds) == "function" then
+        if not ns._zoneQuestsCache then
+            ns._zoneQuestsCache = {}
+            local okIds, allIds = pcall(_G.QuestDB.GetAllIds)
+            local ndb = _G.NpcDB
+            local odb = _G.ObjectDB
+            if okIds and type(allIds) == "table" then
+                for _, qid in ipairs(allIds) do
+                    if type(qid) == "number" then
+                        local started = GetQuestDBField(qid, "startedBy")
+                        if type(started) == "table" then
+                            local addedAreas = {}
+                            local function AddStarterSpawns(spawnsTbl)
+                                if type(spawnsTbl) ~= "table" then return end
+                                for aID, coords in pairs(spawnsTbl) do
+                                    if type(aID) == "number" and not addedAreas[aID] and type(coords) == "table" and #coords > 0 then
+                                        local pt = coords[1]
+                                        if type(pt) == "table" and ns:IsSafeNumber(pt[1]) and ns:IsSafeNumber(pt[2]) and pt[1] > 0 and pt[2] > 0 then
+                                            addedAreas[aID] = true
+                                            local bucket = ns._zoneQuestsCache[aID]
+                                            if not bucket then
+                                                bucket = {}
+                                                ns._zoneQuestsCache[aID] = bucket
+                                            end
+                                            bucket[#bucket + 1] = {
+                                                qid = qid,
+                                                x = pt[1] / 100,
+                                                y = pt[2] / 100,
+                                            }
+                                        end
+                                    end
+                                end
+                            end
+                            if type(started[1]) == "table" and type(ndb) == "table" and type(ndb.Get) == "function" then
+                                for _, npcID in ipairs(started[1]) do
+                                    local okS, sp = pcall(ndb.Get, npcID, "spawns")
+                                    if okS then AddStarterSpawns(sp) end
+                                end
+                            end
+                            if type(started[2]) == "table" and type(odb) == "table" and type(odb.Get) == "function" then
+                                for _, objID in ipairs(started[2]) do
+                                    local okS, sp = pcall(odb.Get, objID, "spawns")
+                                    if okS then AddStarterSpawns(sp) end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        local zoneList = ns._zoneQuestsCache[areaID]
+        if type(zoneList) == "table" then
+            local playerLvl = (type(_G.UnitLevel) == "function" and _G.UnitLevel("player")) or 60
+            local _, _, raceID = (type(_G.UnitRace) == "function" and _G.UnitRace("player")) or nil
+            local _, _, classID = (type(_G.UnitClass) == "function" and _G.UnitClass("player")) or nil
+            local playerRaceMask = (type(raceID) == "number" and raceID > 0) and (2 ^ (raceID - 1)) or 0
+            if type(_G.LibQuestieDB) == "table" and type(_G.LibQuestieDB.Constants) == "table"
+                and type(_G.LibQuestieDB.Constants.raceMaskById) == "table" and raceID then
+                playerRaceMask = _G.LibQuestieDB.Constants.raceMaskById[raceID] or playerRaceMask
+            end
+            local playerClassMask = (type(classID) == "number" and classID > 0) and (2 ^ (classID - 1)) or 0
+            local band = (type(_G.bit) == "table" and _G.bit.band) or nil
+
+            for i = 1, #zoneList do
+                local item = zoneList[i]
+                local qid = item.qid
+                if not seen[qid] and not IsQuestDoneSafe(qid) and not IsOnQuestSafe(qid) then
+                    local reqRaces = GetQuestDBField(qid, "requiredRaces")
+                    local reqClasses = GetQuestDBField(qid, "requiredClasses")
+                    local raceOk = true
+                    local classOk = true
+                    if band and type(reqRaces) == "number" and reqRaces > 0 and playerRaceMask > 0 then
+                        raceOk = (band(reqRaces, playerRaceMask) ~= 0)
+                    end
+                    if band and type(reqClasses) == "number" and reqClasses > 0 and playerClassMask > 0 then
+                        classOk = (band(reqClasses, playerClassMask) ~= 0)
+                    end
+
+                    if raceOk and classOk then
+                        local reasons = {}
+                        local reqLvl = GetQuestDBField(qid, "requiredLevel")
+                        if type(reqLvl) == "number" and reqLvl > playerLvl then
+                            reasons[#reasons + 1] = "Seviye " .. tostring(reqLvl) .. " gerekli"
+                        end
+
+                        local preS = GetQuestDBField(qid, "preQuestSingle")
+                        if type(preS) == "table" and #preS > 0 then
+                            local anyDone = false
+                            for _, pid in ipairs(preS) do
+                                if IsQuestDoneSafe(pid) then anyDone = true; break end
+                            end
+                            if not anyDone then
+                                local pName = GetQuestDBField(preS[1], "name") or ("#" .. tostring(preS[1]))
+                                reasons[#reasons + 1] = "On gorev: " .. pName
+                            end
+                        end
+
+                        local preG = GetQuestDBField(qid, "preQuestGroup")
+                        if type(preG) == "table" and #preG > 0 then
+                            for _, pid in ipairs(preG) do
+                                if not IsQuestDoneSafe(pid) then
+                                    local pName = GetQuestDBField(pid, "name") or ("#" .. tostring(pid))
+                                    reasons[#reasons + 1] = "On gorev: " .. pName
+                                    break
+                                end
+                            end
+                        end
+
+                        local qName = GetQuestDBField(qid, "name") or ("Gorev #" .. tostring(qid))
+                        if #reasons > 0 then
+                            AddPin(qid, item.x, item.y, "locked", qName, nil, table.concat(reasons, " | "))
+                        else
+                            AddPin(qid, item.x, item.y, "available", qName)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
     return points
 end
 
@@ -1574,6 +1702,7 @@ local MAP_FILTER_DEFS = {
     { key = "quests_active",    label = "Aktif Gorevler",            def = true,  icon = "Interface\\GossipFrame\\BattleMasterGossipIcon", color = {1.0, 0.45, 0.35} },
     { key = "quests_completed", label = "Tamamlanan / Teslim (?)",   def = true,  icon = "Interface\\GossipFrame\\ActiveQuestIcon",        color = {0.25, 1.0, 0.45} },
     { key = "quests_available", label = "Alinabilir Gorevler (!)",   def = true,  icon = "Interface\\GossipFrame\\AvailableQuestIcon",     color = {1.0, 0.85, 0.20} },
+    { key = "quests_locked",    label = "Acik Olmayan / Zincir (!)", def = true,  icon = "Interface\\GossipFrame\\AvailableQuestIcon",     color = {0.72, 0.78, 0.88} },
     { key = "service_ah",       label = "Muzayede Evi (AH)",         def = true,  icon = "Interface\\Minimap\\Tracking\\Auctioneer",       color = {1.0, 0.84, 0.25} },
     { key = "service_bank",     label = "Banka",                     def = true,  icon = "Interface\\Minimap\\Tracking\\Banker",           color = {0.95, 0.78, 0.30} },
     { key = "service_flight",   label = "Ucus Noktasi (Flight)",     def = true,  icon = "Interface\\Minimap\\Tracking\\FlightMaster",     color = {0.35, 0.88, 1.0} },
@@ -2029,7 +2158,8 @@ function Waypoint:RefreshWorldMapCompletedCircles()
         local pt = rawQuestPts[i]
         if (pt.pinType == "active" and filters.quests_active)
             or (pt.pinType == "completed" and filters.quests_completed)
-            or (pt.pinType == "available" and filters.quests_available) then
+            or (pt.pinType == "available" and filters.quests_available)
+            or (pt.pinType == "locked" and filters.quests_locked) then
             table.insert(points, pt)
         end
     end
@@ -2100,6 +2230,23 @@ function Waypoint:RefreshWorldMapCompletedCircles()
             pin.icon:SetTexture("Interface\\GossipFrame\\AvailableQuestIcon")
             pin.icon:SetTexCoord(0, 1, 0, 1)
             pin.icon:SetVertexColor(1, 1, 1, 1)
+            pin.icon:Show()
+        elseif pt.pinType == "locked" then
+            -- Henuz acik olmayan / on kosullu zincir gorevi (gumus/gri !)
+            pin:SetSize(16, 16)
+            pin.fill:Hide()
+            if isSelected then
+                pin.ring:SetSize(20, 20)
+                pin.ring:SetVertexColor(0.70, 0.78, 0.92, 0.80)
+                pin.ring:Show()
+            else
+                pin.ring:Hide()
+            end
+            pin.ring2:Hide()
+            pin.icon:SetSize(14, 14)
+            pin.icon:SetTexture("Interface\\GossipFrame\\AvailableQuestIcon")
+            pin.icon:SetTexCoord(0, 1, 0, 1)
+            pin.icon:SetVertexColor(0.68, 0.74, 0.84, 0.88)
             pin.icon:Show()
         else
             -- Tamamen saydam, arkasiz ve bordersiz (mob rozetiyle ayni el/kilic)
