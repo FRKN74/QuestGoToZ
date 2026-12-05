@@ -622,6 +622,336 @@ local function GetWorldMapPartyOwnership(questID)
     return (#rows > 0) and rows or nil
 end
 
+-- =====================================================================
+-- Gorev Zinciri (Adim Adim) & Shift + Hover XP / Para Odulu Yardimcilari
+-- =====================================================================
+local hoveredWorldMapPin = nil
+local chainNextIndex = nil
+local chainIndexBuilt = false
+
+local function GetQuestDBField(qid, field)
+    local qdb = _G.QuestDB
+    if type(qdb) ~= "table" or type(qdb.Get) ~= "function" then
+        return nil
+    end
+    local ok, val = pcall(qdb.Get, qid, field)
+    if ok then return val end
+    return nil
+end
+
+local function EnsureChainNextIndex()
+    if chainIndexBuilt then return end
+    chainIndexBuilt = true
+    chainNextIndex = {}
+
+    local qdb = _G.QuestDB
+    if type(qdb) ~= "table" or type(qdb.Get) ~= "function" then
+        return
+    end
+
+    local allIDs = nil
+    if type(qdb.GetAllIds) == "function" then
+        local ok, ids = pcall(qdb.GetAllIds)
+        if ok and type(ids) == "table" then allIDs = ids end
+    elseif type(qdb.ids) == "table" then
+        allIDs = qdb.ids
+    end
+
+    if type(allIDs) == "table" then
+        for _, qid in ipairs(allIDs) do
+            if type(qid) == "number" then
+                local preS = GetQuestDBField(qid, "preQuestSingle")
+                if type(preS) == "table" and type(preS[1]) == "number" and not chainNextIndex[preS[1]] then
+                    chainNextIndex[preS[1]] = qid
+                end
+                local preG = GetQuestDBField(qid, "preQuestGroup")
+                if type(preG) == "table" and type(preG[1]) == "number" and not chainNextIndex[preG[1]] then
+                    chainNextIndex[preG[1]] = qid
+                end
+            end
+        end
+    end
+end
+
+local function IsQuestDoneSafe(qid)
+    local ok, done = ns:TrySafeC("C_QuestLog", "IsQuestFlaggedCompleted", qid)
+    if ok and done then return true end
+    if type(_G.IsQuestFlaggedCompleted) == "function" then
+        local ok2, done2 = pcall(_G.IsQuestFlaggedCompleted, qid)
+        if ok2 and done2 then return true end
+    end
+    return false
+end
+
+local function IsOnQuestSafe(qid)
+    local ok, onQ = ns:TrySafeC("C_QuestLog", "IsOnQuest", qid)
+    if ok and onQ then return true end
+    return false
+end
+
+local function GetQuestChainSteps(questID)
+    if not ns:IsSafeNumber(questID) then return nil, nil end
+    EnsureChainNextIndex()
+
+    local function GetPrev(qid)
+        local preS = GetQuestDBField(qid, "preQuestSingle")
+        if type(preS) == "table" and type(preS[1]) == "number" and preS[1] > 0 then
+            return preS[1]
+        end
+        local preG = GetQuestDBField(qid, "preQuestGroup")
+        if type(preG) == "table" and type(preG[1]) == "number" and preG[1] > 0 then
+            return preG[1]
+        end
+        return nil
+    end
+
+    local function GetNext(qid)
+        local nxt = GetQuestDBField(qid, "nextQuestInChain")
+        if type(nxt) == "number" and nxt > 0 then return nxt end
+        local bc = GetQuestDBField(qid, "breadcrumbForQuestId")
+        if type(bc) == "number" and bc > 0 then return bc end
+        local children = GetQuestDBField(qid, "childQuests")
+        if type(children) == "table" and type(children[1]) == "number" and children[1] > 0 then
+            return children[1]
+        end
+        if chainNextIndex and chainNextIndex[qid] then
+            return chainNextIndex[qid]
+        end
+        return nil
+    end
+
+    -- 1. Zincirin baslangic gorevine kadar geri git (max 12 adim)
+    local root = questID
+    local seenBack = { [questID] = true }
+    for _ = 1, 12 do
+        local p = GetPrev(root)
+        if not p or seenBack[p] then break end
+        seenBack[p] = true
+        root = p
+    end
+
+    -- 2. Baslangictan ileri dogru tum adimlari topla (max 14 adim)
+    local steps = {}
+    local seenFwd = {}
+    local cur = root
+    local currentIdx = nil
+
+    for _ = 1, 14 do
+        if not cur or seenFwd[cur] then break end
+        seenFwd[cur] = true
+        local name = GetQuestDBField(cur, "name") or ns:GetQuestTitle(cur) or ("Gorev #" .. tostring(cur))
+        local lvl = GetQuestDBField(cur, "questLevel")
+        local isCur = (cur == questID)
+        local idx = #steps + 1
+        if isCur then currentIdx = idx end
+        steps[idx] = {
+            id = cur,
+            name = name,
+            level = (type(lvl) == "number" and lvl > 0) and lvl or nil,
+            done = IsQuestDoneSafe(cur),
+            active = IsOnQuestSafe(cur),
+            isCurrent = isCur,
+        }
+        cur = GetNext(cur)
+    end
+
+    -- Eger mevcut gorev geri/ileri zincirde 2'den az adim ciktiysa zincir degildir
+    if #steps < 2 then
+        return nil, nil
+    end
+    return steps, currentIdx
+end
+
+local function FormatCopper(copper)
+    if not ns:IsSafeNumber(copper) or copper <= 0 then
+        return nil
+    end
+    if type(_G.GetCoinTextureString) == "function" then
+        local ok, s = pcall(_G.GetCoinTextureString, copper)
+        if ok and ns:IsSafeString(s) and s ~= "" then
+            return s
+        end
+    end
+    local g = math.floor(copper / 10000)
+    local s = math.floor((copper % 10000) / 100)
+    local c = copper % 100
+    local parts = {}
+    if g > 0 then parts[#parts + 1] = string.format("|cffffd700%dg|r", g) end
+    if s > 0 or g > 0 then parts[#parts + 1] = string.format("|cffc7c7cf%ds|r", s) end
+    parts[#parts + 1] = string.format("|cffeda55f%dc|r", c)
+    return table.concat(parts, " ")
+end
+
+local function EstimateQuestXPByLevel(lvl)
+    if not ns:IsSafeNumber(lvl) or lvl <= 0 then return nil end
+    local l = math.min(60, math.max(1, math.floor(lvl)))
+    -- Classic/Forever standart gorev XP egrisi yaklasimi
+    local base = math.floor((45 + (l * 45) + (l * l * 1.65)) / 10) * 10
+    return base
+end
+
+local function FormatNumberComma(n)
+    local s = tostring(math.floor(n or 0))
+    return s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+end
+
+local function GetQuestRewardInfo(questID)
+    local xp, xpEstimated = nil, false
+    local money = nil
+
+    local okXP, rawXP = ns:SafeGlobal("GetQuestLogRewardXP", questID)
+    if okXP and ns:IsSafeNumber(rawXP) and rawXP > 0 then
+        xp = rawXP
+    end
+
+    local okM, rawM = ns:SafeGlobal("GetQuestLogRewardMoney", questID)
+    if okM and ns:IsSafeNumber(rawM) and rawM > 0 then
+        money = rawM
+    end
+
+    -- Gorev henuz alinmadiysa (! pin) ve Blizzard API 0 donduyse QuestieDB seviyesinden XP tahmini yap
+    if not xp then
+        local qLvl = GetQuestDBField(questID, "questLevel")
+        local est = EstimateQuestXPByLevel(qLvl)
+        if est and est > 0 then
+            xp = est
+            xpEstimated = true
+        end
+    end
+
+    return xp, xpEstimated, money
+end
+
+local function RenderWorldMapPinTooltip(selfPin)
+    if not GameTooltip or not selfPin or not selfPin.pinData then
+        return
+    end
+    local d = selfPin.pinData
+    GameTooltip:SetOwner(selfPin, "ANCHOR_RIGHT")
+    if d.pinType == "service" then
+        GameTooltip:SetText(d.title or "Hizmet Noktasi", 1.0, 0.86, 0.30)
+        if d.serviceLabel then
+            GameTooltip:AddLine("Kategori: " .. d.serviceLabel, 0.55, 0.88, 1.0)
+        end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine(string.format("Konum: %.1f, %.1f  |  Sol tik: Yol goster  |  Sag tik: Pingle", d.x * 100, d.y * 100), 0.72, 0.80, 0.90)
+        GameTooltip:Show()
+        return
+    end
+
+    local displayTitle = ns:GetQuestTitle(d.questID, d.title)
+    GameTooltip:SetText(displayTitle or ("Gorev #" .. tostring(d.questID)), 1, 0.85, 0.2)
+    if d.isMain then
+        GameTooltip:AddLine("Ana Gorev (Hikaye)", 1.0, 0.62, 0.14)
+    else
+        GameTooltip:AddLine("Yan Gorev", 0.78, 0.82, 0.90)
+    end
+    if d.pinType == "completed" then
+        GameTooltip:AddLine("Durum: Tamamlandi (Teslim NPC'si ?)", 0.25, 1.0, 0.40)
+    elseif d.pinType == "available" then
+        GameTooltip:AddLine("Durum: Alinabilir Gorev (!)", 0.30, 0.85, 1.0)
+    else
+        if d.kind == "loot" then
+            GameTooltip:AddLine("Tur: Toplama / Loot", 1.0, 0.84, 0.28)
+        elseif d.kind == "object" then
+            GameTooltip:AddLine("Tur: Nesne / Etkilesim", 0.35, 0.88, 1.0)
+        else
+            GameTooltip:AddLine("Tur: Mob Kesme", 1.0, 0.42, 0.35)
+        end
+        if ns:IsSafeString(d.subLabel) and d.subLabel ~= "" then
+            GameTooltip:AddLine("Hedef: " .. d.subLabel, 1.0, 0.94, 0.72)
+        end
+        local okObj, objectives = ns:TrySafeC("C_QuestLog", "GetQuestObjectives", d.questID)
+        if okObj and type(objectives) == "table" then
+            for i = 1, math.min(#objectives, 5) do
+                local obj = objectives[i]
+                if type(obj) == "table" and ns:IsSafeString(obj.text) and obj.text ~= "" then
+                    if obj.finished then
+                        GameTooltip:AddLine("- " .. obj.text, 0.35, 1.0, 0.4)
+                    else
+                        GameTooltip:AddLine("- " .. obj.text, 0.92, 0.92, 0.92)
+                    end
+                end
+            end
+        end
+    end
+
+    -- Gorev Zinciri (ister ! ister ? ister aktif gorev olsun adim adim goster)
+    local steps, curIdx = GetQuestChainSteps(d.questID)
+    if steps and #steps >= 2 then
+        GameTooltip:AddLine(" ")
+        local hdr = curIdx
+            and string.format("Gorev Zinciri (Adim %d / %d):", curIdx, #steps)
+            or string.format("Gorev Zinciri (%d Adim):", #steps)
+        GameTooltip:AddLine(hdr, 0.98, 0.78, 0.25)
+
+        for i = 1, #steps do
+            local st = steps[i]
+            local lvlTag = st.level and string.format("[%d] ", st.level) or ""
+            if st.isCurrent then
+                GameTooltip:AddLine(string.format("  > %d. %s%s (Bu gorev)", i, lvlTag, st.name), 0.30, 0.95, 1.0)
+            elseif st.done then
+                GameTooltip:AddLine(string.format("  + %d. %s%s", i, lvlTag, st.name), 0.35, 0.95, 0.45)
+            elseif st.active then
+                GameTooltip:AddLine(string.format("  * %d. %s%s (Aktif)", i, lvlTag, st.name), 1.0, 0.90, 0.45)
+            else
+                GameTooltip:AddLine(string.format("    %d. %s%s", i, lvlTag, st.name), 0.68, 0.72, 0.80)
+            end
+        end
+    end
+
+    -- Shift basili tutuluyorsa XP ve Para odulunu goster
+    if type(_G.IsShiftKeyDown) == "function" and _G.IsShiftKeyDown() then
+        local xp, xpEst, money = GetQuestRewardInfo(d.questID)
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Oduller (Shift):", 1.0, 0.84, 0.25)
+        if xp then
+            local xpStr = (xpEst and "~" or "") .. FormatNumberComma(xp) .. " XP" .. (xpEst and " (Tahmini)" or "")
+            GameTooltip:AddDoubleLine("  Tecrube (XP):", xpStr, 0.80, 0.86, 0.95, 0.68, 0.48, 1.0)
+        else
+            GameTooltip:AddDoubleLine("  Tecrube (XP):", "Bilgi yok", 0.80, 0.86, 0.95, 0.60, 0.62, 0.68)
+        end
+        local coinStr = FormatCopper(money)
+        if coinStr then
+            GameTooltip:AddDoubleLine("  Para Odulu:", coinStr, 0.80, 0.86, 0.95, 1.0, 0.92, 0.55)
+        elseif d.pinType == "available" then
+            GameTooltip:AddDoubleLine("  Para Odulu:", "Gorev alindiginda gorunur", 0.80, 0.86, 0.95, 0.65, 0.70, 0.78)
+        else
+            GameTooltip:AddDoubleLine("  Para Odulu:", "Yok", 0.80, 0.86, 0.95, 0.60, 0.62, 0.68)
+        end
+    else
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Shift basili tut: XP ve Para odulunu goster", 0.55, 0.88, 1.0)
+    end
+
+    -- Grupta kimlerin bu goreve sahip oldugunu goster
+    local pRows = GetWorldMapPartyOwnership(d.questID)
+    if pRows and #pRows > 0 then
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Grupta Kimlerde Var:", 0.55, 0.86, 1.0)
+        for i = 1, #pRows do
+            local pr = pRows[i]
+            GameTooltip:AddDoubleLine("  " .. pr.name, pr.label, pr.cr, pr.cg, pr.cb, pr.lr, pr.lg, pr.lb)
+        end
+    end
+
+    GameTooltip:AddLine(" ")
+    GameTooltip:AddLine(string.format("Konum: %.1f, %.1f  |  Sol tik: Yol goster  |  Sag tik: NPC Pingle", d.x * 100, d.y * 100), 0.72, 0.80, 0.90)
+    GameTooltip:Show()
+end
+
+-- Shift tusuna basildiginda/birakildiginda acik tooltip'i anlik yenile
+local modWatchFrame = CreateFrame("Frame")
+modWatchFrame:RegisterEvent("MODIFIER_STATE_CHANGED")
+modWatchFrame:SetScript("OnEvent", function(_, _, key)
+    if key == "LSHIFT" or key == "RSHIFT" then
+        if hoveredWorldMapPin and GameTooltip and GameTooltip:IsShown() then
+            RenderWorldMapPinTooltip(hoveredWorldMapPin)
+        end
+    end
+end)
+
+
 local function GetOrCreateWorldMapPin(index)
     local pin = worldMapPins[index]
     if pin then
@@ -693,75 +1023,12 @@ local function GetOrCreateWorldMapPin(index)
     end)
 
     pin:SetScript("OnEnter", function(selfPin)
-        if not GameTooltip or not selfPin.pinData then
-            return
-        end
-        local d = selfPin.pinData
-        GameTooltip:SetOwner(selfPin, "ANCHOR_RIGHT")
-        if d.pinType == "service" then
-            GameTooltip:SetText(d.title or "Hizmet Noktasi", 1.0, 0.86, 0.30)
-            if d.serviceLabel then
-                GameTooltip:AddLine("Kategori: " .. d.serviceLabel, 0.55, 0.88, 1.0)
-            end
-            GameTooltip:AddLine(" ")
-            GameTooltip:AddLine(string.format("Konum: %.1f, %.1f  |  Sol tik: Yol goster  |  Sag tik: Pingle", d.x * 100, d.y * 100), 0.72, 0.80, 0.90)
-            GameTooltip:Show()
-            return
-        end
-        local displayTitle = ns:GetQuestTitle(d.questID, d.title)
-        GameTooltip:SetText(displayTitle or ("Gorev #" .. tostring(d.questID)), 1, 0.85, 0.2)
-        if d.isMain then
-            GameTooltip:AddLine("Ana Gorev (Hikaye)", 1.0, 0.62, 0.14)
-        else
-            GameTooltip:AddLine("Yan Gorev", 0.78, 0.82, 0.90)
-        end
-        if d.pinType == "completed" then
-            GameTooltip:AddLine("Durum: Tamamlandi (Teslim NPC'si)", 0.25, 1.0, 0.40)
-        elseif d.pinType == "available" then
-            GameTooltip:AddLine("Durum: Alinabilir Gorev (!)", 0.30, 0.85, 1.0)
-        else
-            if d.kind == "loot" then
-                GameTooltip:AddLine("Tur: Toplama / Loot", 1.0, 0.84, 0.28)
-            elseif d.kind == "object" then
-                GameTooltip:AddLine("Tur: Nesne / Etkilesim", 0.35, 0.88, 1.0)
-            else
-                GameTooltip:AddLine("Tur: Mob Kesme", 1.0, 0.42, 0.35)
-            end
-            if ns:IsSafeString(d.subLabel) and d.subLabel ~= "" then
-                GameTooltip:AddLine("Hedef: " .. d.subLabel, 1.0, 0.94, 0.72)
-            end
-            local okObj, objectives = ns:TrySafeC("C_QuestLog", "GetQuestObjectives", d.questID)
-            if okObj and type(objectives) == "table" then
-                for i = 1, math.min(#objectives, 5) do
-                    local obj = objectives[i]
-                    if type(obj) == "table" and ns:IsSafeString(obj.text) and obj.text ~= "" then
-                        if obj.finished then
-                            GameTooltip:AddLine("- " .. obj.text, 0.35, 1.0, 0.4)
-                        else
-                            GameTooltip:AddLine("- " .. obj.text, 0.92, 0.92, 0.92)
-                        end
-                    end
-                end
-            end
-        end
-
-        -- Grupta kimlerin bu goreve sahip oldugunu goster
-        local pRows = GetWorldMapPartyOwnership(d.questID)
-        if pRows and #pRows > 0 then
-            GameTooltip:AddLine(" ")
-            GameTooltip:AddLine("Grupta Kimlerde Var:", 0.55, 0.86, 1.0)
-            for i = 1, #pRows do
-                local pr = pRows[i]
-                GameTooltip:AddDoubleLine("  " .. pr.name, pr.label, pr.cr, pr.cg, pr.cb, pr.lr, pr.lg, pr.lb)
-            end
-        end
-
-        GameTooltip:AddLine(" ")
-        GameTooltip:AddLine(string.format("Konum: %.1f, %.1f  |  Sol tik: Yol goster  |  Sag tik: NPC Pingle", d.x * 100, d.y * 100), 0.72, 0.80, 0.90)
-        GameTooltip:Show()
+        hoveredWorldMapPin = selfPin
+        RenderWorldMapPinTooltip(selfPin)
     end)
 
     pin:SetScript("OnLeave", function()
+        hoveredWorldMapPin = nil
         if GameTooltip then GameTooltip:Hide() end
     end)
 
