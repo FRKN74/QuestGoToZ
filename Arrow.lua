@@ -842,8 +842,66 @@ local function UpdateWorldMapGuide(playerMapID, px, py, tx, ty, mapWidth, mapHei
 end
 
 -- =====================================================================
--- Gorev Alma / Teslim NPC Ping Sistemi (Minimap + Dunya Haritasi M)
+-- Gorev Alma / Teslim NPC Ping Sistemi (Minimap + Dunya Haritasi M + Resmi Map Pin + Sari Yildiz Hedef Isareti)
 -- =====================================================================
+local function TrySetBlizzardUserPin(mapID, x, y)
+    if type(_G.C_Map) == "table" and type(_G.C_Map.SetUserWaypoint) == "function"
+        and type(_G.UiMapPoint) == "table" and type(_G.UiMapPoint.CreateFromCoordinates) == "function" then
+        local okPt, pt = pcall(_G.UiMapPoint.CreateFromCoordinates, mapID, x, y)
+        if okPt and pt then
+            pcall(_G.C_Map.SetUserWaypoint, pt)
+            if type(_G.C_SuperTrack) == "table" and type(_G.C_SuperTrack.SetSuperTrackedUserWaypoint) == "function" then
+                pcall(_G.C_SuperTrack.SetSuperTrackedUserWaypoint, true)
+            end
+        end
+    end
+end
+
+local function CanSetRaidMark()
+    if type(_G.IsInGroup) ~= "function" or not _G.IsInGroup() then
+        return true -- Tek basina oynarken kendi hedefini isaretleyebilir
+    end
+    if type(_G.UnitIsGroupLeader) == "function" and _G.UnitIsGroupLeader("player") then
+        return true
+    end
+    if type(_G.UnitIsGroupAssistant) == "function" and _G.UnitIsGroupAssistant("player") then
+        return true
+    end
+    return false
+end
+
+local function TryMarkTargetYellowStar(unit, matchName)
+    if type(_G.SetRaidTarget) ~= "function" or type(_G.UnitExists) ~= "function" or not _G.UnitExists(unit) then
+        return
+    end
+    if not CanSetRaidMark() then
+        return
+    end
+    local existing = type(_G.GetRaidTargetIndex) == "function" and _G.GetRaidTargetIndex(unit) or nil
+    if existing == 1 then
+        return
+    end
+    if matchName and matchName ~= "" and type(_G.UnitName) == "function" then
+        local uName = _G.UnitName(unit)
+        if type(uName) == "string" and uName ~= "" then
+            local a = uName:lower()
+            local b = matchName:lower()
+            if a == b or a:find(b, 1, true) or b:find(a, 1, true) then
+                pcall(_G.SetRaidTarget, unit, 1) -- 1 = Sari Yildiz (UI-RaidTargetingIcon_1)
+            end
+        end
+    end
+end
+
+local pendingStarTargetName = nil
+local starMarkFrame = CreateFrame("Frame")
+starMarkFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
+starMarkFrame:SetScript("OnEvent", function()
+    if pendingStarTargetName then
+        TryMarkTargetYellowStar("target", pendingStarTargetName)
+    end
+end)
+
 function ns:PingQuestNPC(loc, kind)
     if type(loc) ~= "table" or not self:IsSafeNumber(loc.mapID)
         or not self:IsSafeNumber(loc.x) or not self:IsSafeNumber(loc.y) then
@@ -859,6 +917,15 @@ function ns:PingQuestNPC(loc, kind)
         startedAt = now,
         duration = PING_DURATION,
     }
+    -- 1) Blizzard'in kendi resmi harita pini + 3D dunya isareti (kendin Ctrl+Tik atmis gibi)
+    TrySetBlizzardUserPin(loc.mapID, loc.x, loc.y)
+
+    -- 2) Hedeflenen NPC/mob ustune Sari Yildiz (Raid Target #1) isareti koy
+    pendingStarTargetName = loc.title
+    if type(_G.UnitExists) == "function" and _G.UnitExists("target") then
+        TryMarkTargetYellowStar("target", loc.title)
+    end
+
     -- Kisa ping sesi (Sessiz mod kapaliysa)
     local soundID = (type(_G.SOUNDKIT) == "table" and _G.SOUNDKIT.MAP_PING) or 3175
     if type(self.PlayAddonSound) == "function" then
