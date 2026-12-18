@@ -21,24 +21,34 @@ local activeTab = "gear" -- "gear" veya "trade"
 local showClassPrefs = false
 local tradeFilter = "all" -- "all", "vendor", "flip"
 local tradeSort = "profit" -- "profit" veya "pct"
-local selectedSlotID = 5 -- Varsayilan: Gogus (Chest)
+local selectedSlotID = 5 -- Varsayilan: Chest
 local minLvlFilter = 1
 local maxLvlFilter = 80
-local minQualityFilter = 2 -- 2=Yesil+, 3=Mavi+, 4=Mor+
+local minQualityFilter = 2 -- 0=All, 2=Uncommon+, 3=Rare+, 4=Epic+
+local armorTypeFilter = "CLASS" -- "CLASS", "ALL", 1=Cloth, 2=Leather, 3=Mail, 4=Plate
 local searchQuery = ""
 local selectedStats = {} -- Coklu efsun/stat secimi: { STA = true, STR = true, ... }
 local itemStatCache = {} -- link -> { STA = 12, STR = 10, ... }
-local weaponHandFilter = "ALL" -- "ALL", "1H", "2H", "RANGED", "SHIELD", "HOLDABLE"
-local weaponSubFilter = -1 -- -1 = Tumu, >=0 = weapon subClassID
+local weaponHandFilter = "ALL" -- "ALL", "1H", "2H", "MAINHAND", "OFFHAND", "RANGED", "SHIELD", "HOLDABLE"
+local weaponSubFilter = -1 -- -1 = All Types, >=0 = weapon subClassID
 local onlyUpgradesFilter = false
 local filterInitialized = false
 
 local scanActive = false
+local scanMode = nil -- "browse" veya "replicate"
 local scanTicker = nil
 local scanIndex = 0
 local scanTotal = 0
 local scanPending = nil
 local scanMarketPending = nil
+local browseQueue = nil
+local browseQueueIdx = 0
+local browseResultsCaptured = 0
+local browseLastProcessedIdx = 0
+local auctImportTicker = nil
+local pendingItemByID = {}
+local auctionatorHooked = false
+local itemRefreshPending = false
 
 -- 16 Ekipman Slotu: Sol (8) ve Sag (8) duzeni (C ekrani gibi)
 local SLOT_DEFS = {
@@ -68,23 +78,23 @@ for i = 1, #SLOT_DEFS do
     SLOT_BY_ID[SLOT_DEFS[i].slotID] = SLOT_DEFS[i]
 end
 
--- Silah alt siniflari (classID=2) -> etiket ve el kategorisi
+-- Silah alt siniflari (classID=2) -> WoW resmi terimleri ve el kategorisi
 local WEAPON_SUBCLASS_INFO = {
-    [0]  = { name = "1H Balta",    short = "1H Balta", hand = "1H",     order = 1 },
-    [4]  = { name = "1H Topuz",    short = "1H Topuz", hand = "1H",     order = 2 },
-    [7]  = { name = "1H Kilic",    short = "1H Kilic", hand = "1H",     order = 3 },
-    [15] = { name = "Hancer",      short = "Hancer",   hand = "1H",     order = 4 },
-    [13] = { name = "Yumruk",      short = "Yumruk",   hand = "1H",     order = 5 },
-    [9]  = { name = "Warglaive",   short = "Glaive",   hand = "1H",     order = 6 },
-    [1]  = { name = "2H Balta",    short = "2H Balta", hand = "2H",     order = 7 },
-    [5]  = { name = "2H Topuz",    short = "2H Topuz", hand = "2H",     order = 8 },
-    [8]  = { name = "2H Kilic",    short = "2H Kilic", hand = "2H",     order = 9 },
-    [6]  = { name = "Sirik",       short = "Sirik",    hand = "2H",     order = 10 },
-    [10] = { name = "Asa (Staff)", short = "Asa",      hand = "2H",     order = 11 },
-    [2]  = { name = "Yay",         short = "Yay",      hand = "RANGED", order = 12 },
-    [3]  = { name = "Tufek",       short = "Tufek",    hand = "RANGED", order = 13 },
-    [18] = { name = "Arbalet",     short = "Arbalet",  hand = "RANGED", order = 14 },
-    [19] = { name = "Degnek",      short = "Degnek",   hand = "RANGED", order = 15 },
+    [0]  = { name = "One-Handed Axes",   short = "1H Axe",     hand = "1H",     order = 1 },
+    [4]  = { name = "One-Handed Maces",  short = "1H Mace",    hand = "1H",     order = 2 },
+    [7]  = { name = "One-Handed Swords", short = "1H Sword",   hand = "1H",     order = 3 },
+    [15] = { name = "Daggers",           short = "Dagger",     hand = "1H",     order = 4 },
+    [13] = { name = "Fist Weapons",      short = "Fist",       hand = "1H",     order = 5 },
+    [9]  = { name = "Warglaives",        short = "Warglaive",  hand = "1H",     order = 6 },
+    [1]  = { name = "Two-Handed Axes",   short = "2H Axe",     hand = "2H",     order = 7 },
+    [5]  = { name = "Two-Handed Maces",  short = "2H Mace",    hand = "2H",     order = 8 },
+    [8]  = { name = "Two-Handed Swords", short = "2H Sword",   hand = "2H",     order = 9 },
+    [6]  = { name = "Polearms",          short = "Polearm",    hand = "2H",     order = 10 },
+    [10] = { name = "Staves",            short = "Staff",      hand = "2H",     order = 11 },
+    [2]  = { name = "Bows",              short = "Bow",        hand = "RANGED", order = 12 },
+    [3]  = { name = "Guns",              short = "Gun",        hand = "RANGED", order = 13 },
+    [18] = { name = "Crossbows",         short = "Crossbow",   hand = "RANGED", order = 14 },
+    [19] = { name = "Wands",             short = "Wand",       hand = "RANGED", order = 15 },
 }
 
 local ARMOR_SUBCLASS_NAMES = {
@@ -92,7 +102,7 @@ local ARMOR_SUBCLASS_NAMES = {
     [2] = "Leather",
     [3] = "Mail",
     [4] = "Plate",
-    [6] = "Kalkan",
+    [6] = "Shield",
 }
 
 -- Coklu secilebilir Efsun / Stat tanimlari (Blizzard GetItemStats anahtarlari + arama takma adlari)
@@ -330,18 +340,18 @@ local function GetItemTypeBadge(item)
         local wInfo = WEAPON_SUBCLASS_INFO[item.subClassID]
         if wInfo then return wInfo.short end
         local h = GetItemHandCategory(item)
-        if h == "2H" then return "2H Silah" end
-        if h == "1H" then return "1H Silah" end
-        if h == "RANGED" then return "Menzilli" end
-        return "Silah"
+        if h == "2H" then return "Two-Hand" end
+        if h == "1H" then return "One-Hand" end
+        if h == "RANGED" then return "Ranged" end
+        return "Weapon"
     elseif item.classID == 4 then
-        if item.equipLoc == "INVTYPE_SHIELD" then return "Kalkan" end
+        if item.equipLoc == "INVTYPE_SHIELD" then return "Shield" end
         if item.equipLoc == "INVTYPE_HOLDABLE" then return "Off-Hand" end
-        if item.equipLoc == "INVTYPE_CLOAK" then return "Pelerin" end
-        if item.equipLoc == "INVTYPE_NECK" then return "Boyun" end
-        if item.equipLoc == "INVTYPE_FINGER" then return "Yuzuk" end
+        if item.equipLoc == "INVTYPE_CLOAK" then return "Back" end
+        if item.equipLoc == "INVTYPE_NECK" then return "Neck" end
+        if item.equipLoc == "INVTYPE_FINGER" then return "Finger" end
         if item.equipLoc == "INVTYPE_TRINKET" then return "Trinket" end
-        return ARMOR_SUBCLASS_NAMES[item.subClassID] or "Zirh"
+        return ARMOR_SUBCLASS_NAMES[item.subClassID] or "Armor"
     end
     return ""
 end
@@ -438,7 +448,7 @@ local function GetEquippedSlotInfo(slotID)
     return nil
 end
 
-local function IsItemUsableForPlayer(item, slotID)
+local function IsItemUsableForPlayer(item, slotID, ignoreArmorTypeRule)
     if type(item) ~= "table" then return false end
     local _, rule = GetPlayerClassInfo()
     local okLvl, pLvl = ns:SafeGlobal("UnitLevel", "player")
@@ -456,8 +466,18 @@ local function IsItemUsableForPlayer(item, slotID)
         if UNIVERSAL_ARMOR_LOCS[item.equipLoc] then
             return true
         end
+        if ignoreArmorTypeRule then
+            return true
+        end
         local allowed = (level < 40) and rule.armorLow or rule.armorHigh
-        return allowed[item.subClassID] == true
+        if allowed[item.subClassID] == true then
+            return true
+        end
+        -- 40+ Plate/Mail siniflari icin alt zirh (orn. Mail/Leather) de giyilebilir
+        if rule.armorLow and rule.armorLow[item.subClassID] == true then
+            return true
+        end
+        return false
     elseif item.classID == 2 then
         if rule.weapons[item.subClassID] ~= true then
             return false
@@ -494,14 +514,17 @@ local function GetUpgradesForSlot(slotID, onlyHigherIlvl, applyInteractiveFilter
     local curIlvl = (eq and eq.ilvl) or 0
     local results = {}
     local qLow = (applyInteractiveFilters and searchQuery and searchQuery ~= "") and string.lower(searchQuery) or nil
+    local isArmorSlot = not (slotID == 16 or slotID == 17 or slotID == 2 or slotID == 15 or slotID == 11 or slotID == 12 or slotID == 13 or slotID == 14)
 
     for _, item in pairs(store.items) do
         if type(item) == "table" and def.equipLocs[item.equipLoc] then
             local req = item.reqLvl or 0
-            local qual = item.quality or 2
-            if req >= minLvlFilter and req <= maxLvlFilter
+            local qual = item.quality or 1
+            local levelOk = (req <= maxLvlFilter) and (req >= minLvlFilter or (req == 0 and minLvlFilter <= 1))
+            local ignoreArmorRule = applyInteractiveFilters and isArmorSlot and (armorTypeFilter == "ALL" or type(armorTypeFilter) == "number")
+            if levelOk
                 and qual >= minQualityFilter
-                and IsItemUsableForPlayer(item, slotID) then
+                and IsItemUsableForPlayer(item, slotID, ignoreArmorRule) then
 
                 local passInteractive = true
                 if applyInteractiveFilters then
@@ -511,10 +534,23 @@ local function GetUpgradesForSlot(slotID, onlyHigherIlvl, applyInteractiveFilter
                     if passInteractive and not ItemMatchesSelectedStats(item) then
                         passInteractive = false
                     end
+                    if passInteractive and isArmorSlot and type(armorTypeFilter) == "number" then
+                        if item.classID ~= 4 or item.subClassID ~= armorTypeFilter then
+                            passInteractive = false
+                        end
+                    end
                     if passInteractive and (slotID == 16 or slotID == 17) then
                         if weaponHandFilter ~= "ALL" then
                             local hand = GetItemHandCategory(item)
-                            if hand ~= weaponHandFilter then
+                            if weaponHandFilter == "MAINHAND" then
+                                if item.equipLoc ~= "INVTYPE_WEAPONMAINHAND" and item.equipLoc ~= "INVTYPE_WEAPON" then
+                                    passInteractive = false
+                                end
+                            elseif weaponHandFilter == "OFFHAND" then
+                                if item.equipLoc ~= "INVTYPE_WEAPONOFFHAND" and item.equipLoc ~= "INVTYPE_WEAPON" then
+                                    passInteractive = false
+                                end
+                            elseif hand ~= weaponHandFilter then
                                 passInteractive = false
                             end
                         end
@@ -559,12 +595,34 @@ local function GetUpgradesForSlot(slotID, onlyHigherIlvl, applyInteractiveFilter
 end
 
 -- =================================================================
--- AH TARAMA MOTORU (C_AuctionHouse.ReplicateItems + GetItemInfoInstant + Yedek DB)
+-- AH TARAMA MOTORU (Canli C_AuctionHouse.SendBrowseQuery + Auctionator Entegrasyonu)
 -- =================================================================
 local scanToken = 0
 
--- Auctionator fiyat veritabanindan piyasa referansi (varsa)
-local function GetAuctionatorMarketPrice(itemID)
+local function IsAuctionatorLoaded()
+    return type(_G.Auctionator) == "table"
+        and (type(_G.Auctionator.API) == "table" or type(_G.Auctionator.Database) == "table")
+end
+
+-- Auctionator fiyat veritabanindan piyasa referansi (API v1 + canli Database + SavedVariables)
+local function GetAuctionatorMarketPrice(itemID, itemLink)
+    if type(_G.Auctionator) == "table" and type(_G.Auctionator.API) == "table" and type(_G.Auctionator.API.v1) == "table" then
+        local api = _G.Auctionator.API.v1
+        if ns:IsSafeString(itemLink) and type(api.GetAuctionPriceByItemLink) == "function" then
+            local ok, p = pcall(api.GetAuctionPriceByItemLink, "QuestGoToZ", itemLink)
+            if ok and ns:IsSafeNumber(p) and p > 0 then return p end
+        end
+        if ns:IsSafeNumber(itemID) and type(api.GetAuctionPriceByItemID) == "function" then
+            local ok, p = pcall(api.GetAuctionPriceByItemID, "QuestGoToZ", itemID)
+            if ok and ns:IsSafeNumber(p) and p > 0 then return p end
+        end
+    end
+    if type(_G.Auctionator) == "table" and type(_G.Auctionator.Database) == "table" and type(_G.Auctionator.Database.db) == "table" then
+        local entry = _G.Auctionator.Database.db[tostring(itemID)]
+        if type(entry) == "table" and ns:IsSafeNumber(entry.m) and entry.m > 0 then
+            return entry.m
+        end
+    end
     if type(_G.AUCTIONATOR_PRICE_DATABASE) ~= "table" then return nil end
     local idStr = tostring(itemID)
     for realmK, realmTbl in pairs(_G.AUCTIONATOR_PRICE_DATABASE) do
@@ -653,6 +711,9 @@ local function FinishScan(msgOverride)
         scanTicker = nil
     end
     scanActive = false
+    scanMode = nil
+    browseQueue = nil
+    browseQueueIdx = 0
     if scanPending then
         local cnt = 0
         for _ in pairs(scanPending) do cnt = cnt + 1 end
@@ -664,8 +725,9 @@ local function FinishScan(msgOverride)
                 store.t = (okT and ns:IsSafeNumber(now)) and now or 0
                 store.items = scanPending
                 store.deals = deals
+                store.source = IsAuctionatorLoaded() and "AH + Auctionator" or "AH"
             end
-            ns:Print(string.format("AH taramasi bitti: %d ekipman, %d karli ticaret firsati bulundu.", cnt, #deals))
+            ns:Print(string.format("AH taramasi bitti: %d ekipman, %d ticaret firsati bulundu.", cnt, #deals))
         elseif msgOverride then
             ns:Print(msgOverride)
         end
@@ -682,88 +744,389 @@ local function FinishScan(msgOverride)
     end
 end
 
--- Yedek: Auctionator veya OneForAll daha once AH taradiysa ondan aninda ice aktar
-local function TryImportExternalAHData()
-    local imported = {}
-    local count = 0
-
-    local function AddItemByID(itemID, price)
-        if not (ns:IsSafeNumber(itemID) and itemID > 0 and ns:IsSafeNumber(price) and price > 0) then return end
-        local okInst, _, _, _, equipLoc, icon, classID, subClassID = ns:TrySafeC("C_Item", "GetItemInfoInstant", itemID)
-        if not okInst then
-            okInst, _, _, _, equipLoc, icon, classID, subClassID = ns:SafeGlobal("GetItemInfoInstant", itemID)
-        end
-        if not (okInst and (classID == 2 or classID == 4) and ns:IsSafeString(equipLoc) and equipLoc ~= "") then
-            return
-        end
-        local okInfo, iName, iLink, iQual, iLvl, reqLvl = ns:TrySafeC("C_Item", "GetItemInfo", itemID)
-        if not okInfo then
-            okInfo, iName, iLink, iQual, iLvl, reqLvl = ns:SafeGlobal("GetItemInfo", itemID)
-        end
-        local link = (okInfo and ns:IsSafeString(iLink)) and iLink or ("item:" .. itemID)
-        local realIlvl = GetSafeItemLevel(link)
-        if realIlvl <= 0 and okInfo and ns:IsSafeNumber(iLvl) then realIlvl = iLvl end
-        local existing = imported[itemID]
-        if not existing or price < existing.price then
-            if not existing then count = count + 1 end
-            imported[itemID] = {
-                id = itemID,
-                link = link,
-                name = (okInfo and ns:IsSafeString(iName)) and iName or ("Esya #" .. itemID),
-                icon = icon or "Interface\\Icons\\INV_Misc_QuestionMark",
-                quality = (okInfo and ns:IsSafeNumber(iQual)) and iQual or 2,
-                ilvl = realIlvl or 0,
-                reqLvl = (okInfo and ns:IsSafeNumber(reqLvl) and reqLvl) or 1,
-                equipLoc = equipLoc,
-                classID = classID,
-                subClassID = ns:IsSafeNumber(subClassID) and subClassID or 0,
-                price = price,
-            }
-        end
+-- Varyant anahtari ile tek bir ekipman kaydini tabloya ekler (random enchant/suffix kaybetmeden)
+-- Performans: Toplu ice aktarmada RequestLoadItemDataByID cagrilmaz (sunucu/UI donmasini onler)
+local function UpsertGearEntry(targetTable, itemID, price, opts)
+    if not (type(targetTable) == "table" and ns:IsSafeNumber(itemID) and itemID > 0 and ns:IsSafeNumber(price) and price > 0) then
+        return false
+    end
+    local okInst, _, _, _, equipLoc, instIcon, classID, subClassID
+    if _G.C_Item and type(_G.C_Item.GetItemInfoInstant) == "function" then
+        okInst, _, _, _, equipLoc, instIcon, classID, subClassID = pcall(_G.C_Item.GetItemInfoInstant, itemID)
+    elseif type(_G.GetItemInfoInstant) == "function" then
+        okInst, _, _, _, equipLoc, instIcon, classID, subClassID = pcall(_G.GetItemInfoInstant, itemID)
+    end
+    if not (okInst and (classID == 2 or classID == 4) and type(equipLoc) == "string" and equipLoc ~= "") then
+        return false
     end
 
-    -- 1) OneForAll AH taramasi varsa
-    if type(_G.OneForAllDB) == "table" and type(_G.OneForAllDB.ahScan) == "table" then
-        for _, realmTbl in pairs(_G.OneForAllDB.ahScan) do
-            if type(realmTbl) == "table" and type(realmTbl.fixed) == "table" then
-                for itemID, price in pairs(realmTbl.fixed) do
-                    AddItemByID(tonumber(itemID), price)
-                end
-            end
-            if type(realmTbl) == "table" and type(realmTbl.var) == "table" then
-                for key, price in pairs(realmTbl.var) do
-                    local id = tonumber(tostring(key):match("^item:(%d+)"))
-                    if id then AddItemByID(id, price) end
-                end
-            end
-        end
+    opts = opts or {}
+    local itemRef = (type(opts.link) == "string" and opts.link ~= "") and opts.link or ("item:" .. itemID)
+    local okInfo, iName, iLink, iQual, iLvl, reqLvl
+    if _G.C_Item and type(_G.C_Item.GetItemInfo) == "function" then
+        okInfo, iName, iLink, iQual, iLvl, reqLvl = pcall(_G.C_Item.GetItemInfo, itemRef)
+    elseif type(_G.GetItemInfo) == "function" then
+        okInfo, iName, iLink, iQual, iLvl, reqLvl = pcall(_G.GetItemInfo, itemRef)
     end
 
-    -- 2) Auctionator veritabani varsa
-    if count == 0 and type(_G.AUCTIONATOR_PRICE_DATABASE) == "table" then
+    local finalLink = (okInfo and type(iLink) == "string") and iLink or itemRef
+    local finalName = (type(opts.name) == "string" and opts.name ~= "") and opts.name
+        or ((okInfo and type(iName) == "string") and iName)
+        or ("Item #" .. itemID)
+    if type(opts.suffixLabel) == "string" and opts.suffixLabel ~= "" and not finalName:find(opts.suffixLabel, 1, true) then
+        finalName = finalName .. " " .. opts.suffixLabel
+    end
+
+    local finalQual = (type(opts.quality) == "number" and opts.quality >= 0) and opts.quality
+        or ((okInfo and type(iQual) == "number") and iQual)
+        or 2
+    local realIlvl = (type(opts.itemLevel) == "number" and opts.itemLevel > 0) and math.floor(opts.itemLevel)
+        or ((okInfo and type(iLvl) == "number" and iLvl > 0) and math.floor(iLvl))
+        or 0
+    if realIlvl <= 0 and okInfo and type(iLink) == "string" then
+        realIlvl = GetSafeItemLevel(finalLink)
+    end
+    local finalReq = (okInfo and type(reqLvl) == "number" and reqLvl >= 0) and reqLvl
+        or (type(opts.reqLvl) == "number" and opts.reqLvl or 0)
+
+    local variantKey = opts.variantKey
+    if type(variantKey) ~= "string" or variantKey == "" then
+        variantKey = tostring(itemID) .. ":" .. tostring(opts.itemSuffix or 0) .. ":" .. tostring(realIlvl or 0)
+    end
+
+    local existing = targetTable[variantKey]
+    if not existing or price < existing.price then
+        local entry = {
+            id = itemID,
+            key = variantKey,
+            link = finalLink,
+            name = finalName,
+            icon = opts.icon or instIcon or "Interface\\Icons\\INV_Misc_QuestionMark",
+            quality = finalQual,
+            ilvl = realIlvl or 0,
+            reqLvl = finalReq,
+            equipLoc = equipLoc,
+            classID = classID,
+            subClassID = (type(subClassID) == "number") and subClassID or 0,
+            price = price,
+            qty = opts.qty or 1,
+            fromAuctionator = opts.fromAuctionator or false,
+        }
+        targetTable[variantKey] = entry
+        if entry.ilvl <= 0 or entry.name:sub(1, 6) == "Item #" then
+            local bucket = pendingItemByID[itemID]
+            if not bucket then
+                bucket = {}
+                pendingItemByID[itemID] = bucket
+            end
+            bucket[variantKey] = entry
+        end
+        return (existing == nil)
+    end
+    return false
+end
+
+-- Auctionator DB anahtarindan (12345, gr:12345:suffix, g:12345:ilvl) itemID ve varyant bilgisini cikarir
+local function ParseAuctionatorDBKey(rawKey)
+    if type(rawKey) ~= "string" then
+        rawKey = tostring(rawKey or "")
+    end
+    local first = rawKey:sub(1, 2)
+    if first == "p:" then return nil, nil, nil, nil end
+    if first == "gr" then
+        local idStr, suffix = rawKey:match("^gr:(%d+):(.+)$")
+        if idStr then return tonumber(idStr), suffix, nil, rawKey end
+        return nil, nil, nil, nil
+    elseif first == "g:" then
+        local gId, gIlvl = rawKey:match("^g:(%d+):(%d+)$")
+        if gId then return tonumber(gId), nil, tonumber(gIlvl), rawKey end
+        return nil, nil, nil, nil
+    end
+    local plainId = rawKey:match("^(%d+)$")
+    if plainId then
+        return tonumber(plainId), nil, nil, rawKey
+    end
+    return nil, nil, nil, nil
+end
+
+-- SIFIR DONMALI ASENKRON AUCTIONATOR ICE AKTARICI (Her karede maks 4 ms CPU butcesi)
+local function TryImportExternalAHData(silent)
+    if auctImportTicker then
+        auctImportTicker:Cancel()
+        auctImportTicker = nil
+    end
+
+    local sourceTbl = nil
+    if type(_G.Auctionator) == "table" and type(_G.Auctionator.Database) == "table" and type(_G.Auctionator.Database.db) == "table" then
+        sourceTbl = _G.Auctionator.Database.db
+    elseif type(_G.AUCTIONATOR_PRICE_DATABASE) == "table" then
         for realmK, realmTbl in pairs(_G.AUCTIONATOR_PRICE_DATABASE) do
             if type(realmTbl) == "table" and realmK ~= "__dbversion" then
-                for k, v in pairs(realmTbl) do
-                    local id = tonumber(tostring(k):match("^(%d+)"))
-                    local price = (type(v) == "table" and v.m) or nil
-                    if id and ns:IsSafeNumber(price) and price > 0 then
-                        AddItemByID(id, price)
+                sourceTbl = realmTbl
+                break
+            end
+        end
+    end
+
+    if type(sourceTbl) ~= "table" then
+        if not silent then
+            ns:Print("Auctionator veritabani bulunamadi. AH acip Auctionator Full Scan veya 'AH Tara' yapin.")
+        end
+        return 0
+    end
+
+    local imported = {}
+    local count = 0
+    local scanned = 0
+    local lastKey = nil
+    wipe(pendingItemByID)
+
+    if mainFrame and mainFrame.scanStatusText then
+        mainFrame.scanStatusText:SetText("Auctionator okunuyor...")
+    end
+
+    local function ProcessChunk()
+        local startMs = (type(_G.debugprofilestop) == "function") and _G.debugprofilestop() or 0
+        local processedInChunk = 0
+
+        while processedInChunk < 300 do
+            local k, v = next(sourceTbl, lastKey)
+            if k == nil then
+                -- Tamamlandi!
+                if auctImportTicker then
+                    auctImportTicker:Cancel()
+                    auctImportTicker = nil
+                end
+                if count > 0 then
+                    local store = GetAHStore(true)
+                    if store then
+                        local okT, now = ns:SafeGlobal("time")
+                        store.t = (okT and ns:IsSafeNumber(now)) and now or 0
+                        store.items = imported
+                        store.source = "Auctionator"
+                    end
+                    if not silent then
+                        ns:Print(string.format("Auctionator senkronize edildi: %d ekipman yuklendi.", count))
+                    end
+                elseif not silent then
+                    ns:Print("Auctionator veritabaninda ekipman bulunamadi.")
+                end
+                if mainFrame and mainFrame:IsShown() then
+                    GearAdvisor:RefreshAll()
+                end
+                return
+            end
+
+            lastKey = k
+            scanned = scanned + 1
+            processedInChunk = processedInChunk + 1
+
+            local price = (type(v) == "table" and v.m) or nil
+            if type(price) == "number" and price > 0 then
+                local itemID, suffixLabel, gIlvl, varKey = ParseAuctionatorDBKey(k)
+                if itemID then
+                    if UpsertGearEntry(imported, itemID, price, {
+                        variantKey = varKey,
+                        suffixLabel = suffixLabel,
+                        itemLevel = gIlvl,
+                        fromAuctionator = true,
+                    }) then
+                        count = count + 1
+                    end
+                end
+            end
+
+            if startMs > 0 and (processedInChunk % 40 == 0) then
+                if (_G.debugprofilestop() - startMs) >= 3.5 then
+                    break
+                end
+            end
+        end
+
+        if mainFrame and mainFrame.scanStatusText then
+            mainFrame.scanStatusText:SetText(string.format("Auctionator... (%d esya)", count))
+        end
+    end
+
+    if _G.C_Timer and type(_G.C_Timer.NewTicker) == "function" then
+        auctImportTicker = _G.C_Timer.NewTicker(0.01, ProcessChunk)
+        return 1 -- Asenkron baslatildi
+    else
+        ProcessChunk()
+        return count
+    end
+end
+
+-- Canli C_AuctionHouse.SendBrowseQuery tarama motoru (AH acikken 15 dk beklemesiz, O(N) artimli)
+local function ConsumeCurrentBrowseResults()
+    local ah = _G.C_AuctionHouse
+    if not (ah and type(ah.GetBrowseResults) == "function") then return end
+    local okR, results = pcall(ah.GetBrowseResults)
+    if not (okR and type(results) == "table") then return end
+
+    local startIdx = browseLastProcessedIdx + 1
+    if startIdx > #results then
+        startIdx = 1
+    end
+    for i = startIdx, #results do
+        local res = results[i]
+        if type(res) == "table" and type(res.itemKey) == "table" then
+            local ik = res.itemKey
+            local itemID = ik.itemID
+            local price = res.minPrice
+            if ns:IsSafeNumber(itemID) and itemID > 0 and ns:IsSafeNumber(price) and price > 0 then
+                local keyInfo = nil
+                if type(ah.GetItemKeyInfo) == "function" then
+                    local okKI, ki = pcall(ah.GetItemKeyInfo, ik)
+                    if okKI and type(ki) == "table" then keyInfo = ki end
+                end
+                local iSuffix = ns:IsSafeNumber(ik.itemSuffix) and ik.itemSuffix or 0
+                local iLvl = ns:IsSafeNumber(ik.itemLevel) and ik.itemLevel or 0
+                local varKey = string.format("%d:%d:%d", itemID, iSuffix, iLvl)
+                local link = (keyInfo and ns:IsSafeString(keyInfo.appearanceLink)) and keyInfo.appearanceLink or ("item:" .. itemID)
+
+                local added = UpsertGearEntry(scanPending, itemID, price, {
+                    variantKey = varKey,
+                    itemSuffix = iSuffix,
+                    itemLevel = iLvl,
+                    name = keyInfo and keyInfo.itemName or nil,
+                    icon = keyInfo and keyInfo.iconFileID or nil,
+                    quality = keyInfo and keyInfo.quality or nil,
+                    link = link,
+                    qty = ns:IsSafeNumber(res.totalQuantity) and res.totalQuantity or 1,
+                })
+                if added then
+                    browseResultsCaptured = browseResultsCaptured + 1
+                end
+
+                -- Ticaret/Kar analizi icin piyasa haritasina da ekle
+                if scanMarketPending then
+                    local m = scanMarketPending[itemID]
+                    if not m then
+                        local okInfoM, iNameM, iLinkM, iQualM, _, _, _, _, _, _, iIconM, sellPrice = ns:TrySafeC("C_Item", "GetItemInfo", link)
+                        scanMarketPending[itemID] = {
+                            min1 = price,
+                            min2 = nil,
+                            count = ns:IsSafeNumber(res.totalQuantity) and res.totalQuantity or 1,
+                            name = (keyInfo and ns:IsSafeString(keyInfo.itemName)) and keyInfo.itemName or ((okInfoM and ns:IsSafeString(iNameM)) and iNameM) or ("Item #" .. itemID),
+                            link = (okInfoM and ns:IsSafeString(iLinkM)) and iLinkM or link,
+                            icon = (keyInfo and keyInfo.iconFileID) or (okInfoM and iIconM) or "Interface\\Icons\\INV_Misc_QuestionMark",
+                            quality = (keyInfo and ns:IsSafeNumber(keyInfo.quality)) and keyInfo.quality or ((okInfoM and ns:IsSafeNumber(iQualM)) and iQualM) or 1,
+                            sellPrice = (okInfoM and ns:IsSafeNumber(sellPrice)) and sellPrice or 0,
+                        }
+                    elseif price < m.min1 then
+                        m.min2 = m.min1
+                        m.min1 = price
+                        m.count = m.count + (ns:IsSafeNumber(res.totalQuantity) and res.totalQuantity or 1)
                     end
                 end
             end
         end
     end
+    browseLastProcessedIdx = #results
 
-    if count > 0 then
-        local store = GetAHStore(true)
-        if store then
-            local okT, now = ns:SafeGlobal("time")
-            store.t = (okT and ns:IsSafeNumber(now)) and now or 0
-            store.items = imported
-        end
-        return count
+    if ahScanBtn and ahScanBtn.label then
+        ahScanBtn.label:SetText(string.format("Taraniyor (%d)", browseResultsCaptured))
     end
-    return 0
+    if mainFrame and mainFrame.scanStatusText then
+        local stepLbl = (browseQueue and browseQueue[browseQueueIdx] and browseQueue[browseQueueIdx].label) or "AH"
+        mainFrame.scanStatusText:SetText(string.format("%s taraniyor... (%d esya)", stepLbl, browseResultsCaptured))
+    end
+end
+
+local function SendNextBrowseStep()
+    if not (scanActive and scanMode == "browse" and type(browseQueue) == "table") then return end
+    local ahOpen = (_G.AuctionHouseFrame and _G.AuctionHouseFrame:IsShown())
+    if not ahOpen then
+        FinishScan("AH penceresi kapatildi — tarama tamamlandi.")
+        return
+    end
+    browseQueueIdx = browseQueueIdx + 1
+    browseLastProcessedIdx = 0
+    local step = browseQueue[browseQueueIdx]
+    if not step then
+        FinishScan("AH'de uygun ekipman bulunamadi.")
+        return
+    end
+
+    local ah = _G.C_AuctionHouse
+    if mainFrame and mainFrame.scanStatusText then
+        mainFrame.scanStatusText:SetText(string.format("%s taraniyor... (%d)", step.label, browseResultsCaptured))
+    end
+    pcall(ah.SendBrowseQuery, {
+        searchString = "",
+        sorts = {},
+        filters = {},
+        itemClassFilters = { { classID = step.classID } },
+    })
+end
+
+local function OnBrowseResultsEvent()
+    if not (scanActive and scanMode == "browse") then return end
+    ConsumeCurrentBrowseResults()
+    local ah = _G.C_AuctionHouse
+    local hasFull = true
+    if ah and type(ah.HasFullBrowseResults) == "function" then
+        local okF, full = pcall(ah.HasFullBrowseResults)
+        if okF and ns:IsSafeBoolean(full) then
+            hasFull = full
+        end
+    end
+    if not hasFull and ah and type(ah.RequestMoreBrowseResults) == "function" then
+        if _G.C_Timer and type(_G.C_Timer.After) == "function" then
+            _G.C_Timer.After(0.15, function()
+                if scanActive and scanMode == "browse" and _G.AuctionHouseFrame and _G.AuctionHouseFrame:IsShown() then
+                    pcall(ah.RequestMoreBrowseResults)
+                end
+            end)
+        else
+            pcall(ah.RequestMoreBrowseResults)
+        end
+    else
+        if _G.C_Timer and type(_G.C_Timer.After) == "function" then
+            _G.C_Timer.After(0.25, SendNextBrowseStep)
+        else
+            SendNextBrowseStep()
+        end
+    end
+end
+
+local function StartLiveBrowseScan()
+    local ah = _G.C_AuctionHouse
+    if not (ah and type(ah.SendBrowseQuery) == "function") then return false end
+
+    scanToken = scanToken + 1
+    local myToken = scanToken
+    if scanTicker then scanTicker:Cancel(); scanTicker = nil end
+    scanActive = true
+    scanMode = "browse"
+    scanPending = {}
+    scanMarketPending = {}
+    browseResultsCaptured = 0
+    browseQueueIdx = 0
+    browseQueue = {
+        { classID = 4, label = "Armor" },
+        { classID = 2, label = "Weapons" },
+    }
+
+    if ahScanBtn and ahScanBtn.label then
+        ahScanBtn.label:SetText("AH Taraniyor...")
+    end
+    if mainFrame and mainFrame.scanStatusText then
+        mainFrame.scanStatusText:SetText("Canli AH taraniyor...")
+    end
+    ns:Print("Canli AH taramasi baslatildi (Armor + Weapons)...")
+    SendNextBrowseStep()
+
+    -- 25 sn guvenlik zaman asimi (takili kalmasin)
+    if _G.C_Timer and type(_G.C_Timer.After) == "function" then
+        _G.C_Timer.After(25, function()
+            if myToken == scanToken and scanActive and scanMode == "browse" then
+                FinishScan("AH taramasi tamamlandi.")
+            end
+        end)
+    end
+    return true
 end
 
 local function ProcessScanBatch()
@@ -813,39 +1176,16 @@ local function ProcessScanBatch()
                     end
                 end
 
-                -- 2) Ekipman yukseltme icin giyilebilir esyalari topla (quality >= 2)
-                if ns:IsSafeNumber(quality) and quality >= 2 then
-                    local okInst, _, _, _, equipLoc, instIcon, classID, subClassID = ns:TrySafeC("C_Item", "GetItemInfoInstant", itemID)
-                    if not okInst then
-                        okInst, _, _, _, equipLoc, instIcon, classID, subClassID = ns:SafeGlobal("GetItemInfoInstant", itemID)
-                    end
-                    if okInst and (classID == 2 or classID == 4) and ns:IsSafeString(equipLoc) and equipLoc ~= "" then
-                        local okInfo, iName, iLink, iQual, iLvl, reqLvl = ns:TrySafeC("C_Item", "GetItemInfo", itemRef)
-                        if not okInfo then
-                            okInfo, iName, iLink, iQual, iLvl, reqLvl = ns:SafeGlobal("GetItemInfo", itemRef)
-                        end
-                        local finalLink = (okInfo and ns:IsSafeString(iLink)) and iLink or itemRef
-                        local realIlvl = GetSafeItemLevel(finalLink)
-                        if realIlvl <= 0 and okInfo and ns:IsSafeNumber(iLvl) then realIlvl = iLvl end
-                        local finalReq = (okInfo and ns:IsSafeNumber(reqLvl) and reqLvl > 0) and reqLvl or (ns:IsSafeNumber(repLevel) and repLevel or 1)
-
-                        local existing = scanPending[itemID]
-                        if not existing or buyout < existing.price then
-                            scanPending[itemID] = {
-                                id = itemID,
-                                link = finalLink,
-                                name = (okInfo and ns:IsSafeString(iName)) and iName or (ns:IsSafeString(name) and name) or ("Esya #" .. itemID),
-                                icon = instIcon or texture or "Interface\\Icons\\INV_Misc_QuestionMark",
-                                quality = (okInfo and ns:IsSafeNumber(iQual)) and iQual or quality,
-                                ilvl = realIlvl or 0,
-                                reqLvl = finalReq,
-                                equipLoc = equipLoc,
-                                classID = classID,
-                                subClassID = ns:IsSafeNumber(subClassID) and subClassID or 0,
-                                price = buyout,
-                            }
-                        end
-                    end
+                -- 2) Ekipman yukseltme icin tum giyilebilir esyalari topla (random suffix varyantlariyla)
+                if ns:IsSafeNumber(quality) and quality >= 1 then
+                    UpsertGearEntry(scanPending, itemID, buyout, {
+                        variantKey = itemRef,
+                        name = ns:IsSafeString(name) and name or nil,
+                        icon = texture,
+                        quality = quality,
+                        reqLvl = ns:IsSafeNumber(repLevel) and repLevel or 0,
+                        link = itemRef,
+                    })
                 end
             end
         end
@@ -895,10 +1235,24 @@ function GearAdvisor:StartAHScan()
     end
 
     local ahOpen = (_G.AuctionHouseFrame and _G.AuctionHouseFrame:IsShown())
+    if not ahOpen then
+        ns:Print("AH taramasi sadece Auction House (Muzayede Evi) acikken yapilabilir.")
+        if mainFrame and mainFrame.scanStatusText then
+            mainFrame.scanStatusText:SetText("Once Auction House acin!")
+        end
+        return
+    end
+
     local ah = _G.C_AuctionHouse
 
-    -- 1) Istemci hafizasinda zaten hazir replicate listesi varsa beklemeden oku!
-    if ahOpen and ah and type(ah.GetNumReplicateItems) == "function" then
+    -- 1) Modern Canli Browse Taramasi (15 dk beklemesiz, tum Armor + Weapons ve random suffix varyantlari)
+    if ah and type(ah.SendBrowseQuery) == "function" then
+        StartLiveBrowseScan()
+        return
+    end
+
+    -- 2) Yedek: ReplicateItems (eski AH API'si varsa)
+    if ah and type(ah.GetNumReplicateItems) == "function" then
         local okN, existingTotal = pcall(ah.GetNumReplicateItems)
         if okN and ns:IsSafeNumber(existingTotal) and existingTotal > 0 then
             ns:Print(string.format("AH listesi hazir (%d kayit), okunuyor...", existingTotal))
@@ -907,56 +1261,42 @@ function GearAdvisor:StartAHScan()
         end
     end
 
-    -- 2) AH acik degilse Auctionator / OneForAll verisinden ice aktar
-    if not ahOpen then
-        local imp = TryImportExternalAHData()
-        if imp > 0 then
-            ns:Print(string.format("Mevcut AH veritabanindan %d ekipman yuklendi.", imp))
-            self:RefreshAll()
-        else
-            ns:Print("AH taramak icin once Auction House (Muzayede Evi) acin.")
+    if ah and type(ah.ReplicateItems) == "function" then
+        scanToken = scanToken + 1
+        local myToken = scanToken
+        if ahScanBtn and ahScanBtn.label then
+            ahScanBtn.label:SetText("Sunucu bekleniyor...")
+        end
+        if mainFrame and mainFrame.scanStatusText then
+            mainFrame.scanStatusText:SetText("AH sunucusu bekleniyor...")
+        end
+        ns:Print("AH taramasi istendi...")
+        pcall(ah.ReplicateItems)
+
+        if _G.C_Timer and type(_G.C_Timer.After) == "function" then
+            _G.C_Timer.After(15, function()
+                if myToken ~= scanToken or scanActive then return end
+                local okN, lateTotal = pcall(ah.GetNumReplicateItems)
+                if okN and ns:IsSafeNumber(lateTotal) and lateTotal > 0 then
+                    BeginReadingReplicateData()
+                    return
+                end
+                local imp = TryImportExternalAHData(true)
+                if imp > 0 then
+                    FinishScan(string.format("Auctionator veritabanindan %d ekipman yuklendi.", imp))
+                else
+                    FinishScan("AH sunucusu yanit vermedi. Biraz sonra tekrar deneyin.")
+                end
+            end)
         end
         return
     end
 
-    if not (ah and type(ah.ReplicateItems) == "function") then
-        local imp = TryImportExternalAHData()
-        if imp > 0 then
-            ns:Print(string.format("AH veritabanindan %d ekipman yuklendi.", imp))
-            self:RefreshAll()
-        else
-            ns:Print("Bu surumde ReplicateItems desteklenmiyor.")
-        end
-        return
-    end
-
-    scanToken = scanToken + 1
-    local myToken = scanToken
-    if ahScanBtn and ahScanBtn.label then
-        ahScanBtn.label:SetText("Sunucu bekleniyor...")
-    end
-    if mainFrame and mainFrame.scanStatusText then
-        mainFrame.scanStatusText:SetText("AH sunucusu bekleniyor...")
-    end
-    ns:Print("AH taramasi istendi (sunucu 10-15 sn surebilir)...")
-    pcall(ah.ReplicateItems)
-
-    -- 15 sn timeout: Blizzard 15 dk cooldown'daysa yedek DB'den yukle ve takili kalma!
-    if _G.C_Timer and type(_G.C_Timer.After) == "function" then
-        _G.C_Timer.After(15, function()
-            if myToken ~= scanToken or scanActive then return end
-            local okN, lateTotal = pcall(ah.GetNumReplicateItems)
-            if okN and ns:IsSafeNumber(lateTotal) and lateTotal > 0 then
-                BeginReadingReplicateData()
-                return
-            end
-            local imp = TryImportExternalAHData()
-            if imp > 0 then
-                FinishScan(string.format("AH 15 dk bekleme suresinde — mevcut veritabanindan %d ekipman yuklendi.", imp))
-            else
-                FinishScan("AH sunucusu yanit vermedi (son 15 dk icinde baska addon taramis olabilir). Biraz sonra tekrar deneyin.")
-            end
-        end)
+    local imp = TryImportExternalAHData(false)
+    if imp > 0 then
+        self:RefreshAll()
+    else
+        ns:Print("AH tarama API'si bulunamadi.")
     end
 end
 
@@ -1060,6 +1400,151 @@ local function CreateCleanInput(parent, w, h, numeric, maxChars, placeholder)
 
     eb.bg = boxBg
     return eb, boxBg
+end
+
+-- Modern Koyu Cam ComboBox (Dropdown) Bileseni
+local activeComboMenu = nil
+local comboMenuRows = {}
+
+local function CloseComboMenu()
+    if activeComboMenu then
+        activeComboMenu:Hide()
+        activeComboMenu._owner = nil
+    end
+end
+
+local function OpenComboMenu(ownerBtn, options, currentVal, onSelect)
+    if not activeComboMenu then
+        local menu = CreateFrame("Frame", "QuestGoToZComboMenu", UIParent, "BackdropTemplate")
+        menu:SetFrameStrata("TOOLTIP")
+        menu:SetFrameLevel(100)
+        menu:SetClampedToScreen(true)
+        menu:SetBackdrop({
+            bgFile = WHITE_TEX,
+            edgeFile = WHITE_TEX,
+            edgeSize = 1,
+            insets = { left = 1, right = 1, top = 1, bottom = 1 },
+        })
+        menu:SetBackdropColor(0.04, 0.065, 0.115, 0.98)
+        menu:SetBackdropBorderColor(0.42, 0.80, 1.0, 0.72)
+        menu:EnableMouse(true)
+
+        -- Disari tiklaninca kapatmak icin gorunmez arka katman
+        local catcher = CreateFrame("Button", nil, menu)
+        catcher:SetFrameStrata("TOOLTIP")
+        catcher:SetFrameLevel(99)
+        catcher:SetAllPoints(UIParent)
+        catcher:SetScript("OnClick", CloseComboMenu)
+        menu.catcher = catcher
+        activeComboMenu = menu
+    end
+
+    if activeComboMenu:IsShown() and activeComboMenu._owner == ownerBtn then
+        CloseComboMenu()
+        return
+    end
+
+    local menu = activeComboMenu
+    menu._owner = ownerBtn
+    local menuW = math.max(ownerBtn:GetWidth() or 120, 136)
+    local rowH = 20
+
+    for i = 1, math.max(#options, #comboMenuRows) do
+        local opt = options[i]
+        local row = comboMenuRows[i]
+        if opt then
+            if not row then
+                row = CreateFrame("Button", nil, menu, "BackdropTemplate")
+                row:SetHeight(rowH)
+                row:SetBackdrop({ bgFile = WHITE_TEX })
+                local fs = row:CreateFontString(nil, "OVERLAY")
+                StyleFont(fs, 11, 0.90, 0.94, 1.0)
+                fs:SetPoint("LEFT", row, "LEFT", 8, 0)
+                fs:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+                fs:SetJustifyH("LEFT")
+                fs:SetWordWrap(false)
+                row.label = fs
+                comboMenuRows[i] = row
+            end
+            row:SetWidth(menuW - 4)
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", menu, "TOPLEFT", 2, -2 - (i - 1) * rowH)
+            local isSel = (opt.value == currentVal)
+            row.label:SetText(opt.label)
+            if isSel then
+                row:SetBackdropColor(0.18, 0.42, 0.62, 0.88)
+                row.label:SetTextColor(1.0, 0.90, 0.42)
+            else
+                row:SetBackdropColor(0, 0, 0, 0)
+                row.label:SetTextColor(0.88, 0.92, 0.98)
+            end
+            row:SetScript("OnEnter", function(selfR)
+                selfR:SetBackdropColor(0.14, 0.30, 0.48, 0.92)
+            end)
+            row:SetScript("OnLeave", function(selfR)
+                if isSel then
+                    selfR:SetBackdropColor(0.18, 0.42, 0.62, 0.88)
+                else
+                    selfR:SetBackdropColor(0, 0, 0, 0)
+                end
+            end)
+            row:SetScript("OnClick", function()
+                CloseComboMenu()
+                if onSelect then onSelect(opt.value, opt.label) end
+            end)
+            row:Show()
+        elseif row then
+            row:Hide()
+        end
+    end
+
+    menu:SetSize(menuW, #options * rowH + 4)
+    menu:ClearAllPoints()
+    menu:SetPoint("TOPLEFT", ownerBtn, "BOTTOMLEFT", 0, -2)
+    menu:Show()
+end
+
+local function CreateComboBox(parent, w, h, getOptionsFn, getValueFn, onSelectFn)
+    local btn = CreateFrame("Button", nil, parent, "BackdropTemplate")
+    btn:SetSize(w, h)
+    btn:SetBackdrop({
+        bgFile = WHITE_TEX,
+        edgeFile = WHITE_TEX,
+        edgeSize = 1,
+        insets = { left = 1, right = 1, top = 1, bottom = 1 },
+    })
+    btn:SetBackdropColor(0.06, 0.095, 0.16, 0.94)
+    btn:SetBackdropBorderColor(0.42, 0.72, 0.98, 0.38)
+
+    local lbl = btn:CreateFontString(nil, "OVERLAY")
+    StyleFont(lbl, 11, 0.92, 0.95, 1.0)
+    lbl:SetPoint("LEFT", btn, "LEFT", 7, 0)
+    lbl:SetPoint("RIGHT", btn, "RIGHT", -16, 0)
+    lbl:SetJustifyH("LEFT")
+    lbl:SetWordWrap(false)
+    btn.label = lbl
+
+    local arrow = btn:CreateFontString(nil, "OVERLAY")
+    StyleFont(arrow, 10, 0.55, 0.82, 1.0)
+    arrow:SetPoint("RIGHT", btn, "RIGHT", -5, 0)
+    arrow:SetText("v")
+    btn.arrow = arrow
+
+    btn:SetScript("OnEnter", function(selfB)
+        selfB:SetBackdropColor(0.11, 0.17, 0.28, 0.98)
+        selfB:SetBackdropBorderColor(0.48, 0.84, 1.0, 0.85)
+    end)
+    btn:SetScript("OnLeave", function(selfB)
+        selfB:SetBackdropColor(0.06, 0.095, 0.16, 0.94)
+        selfB:SetBackdropBorderColor(0.42, 0.72, 0.98, 0.38)
+    end)
+    btn:SetScript("OnClick", function(selfB)
+        local opts = getOptionsFn and getOptionsFn() or {}
+        if #opts == 0 then return end
+        local cur = getValueFn and getValueFn() or nil
+        OpenComboMenu(selfB, opts, cur, onSelectFn)
+    end)
+    return btn
 end
 
 -- =================================================================
@@ -1187,10 +1672,10 @@ local function EnsureMainFrame()
     minBox:HookScript("OnEditFocusLost", ApplyLevelInputs)
     maxBox:HookScript("OnEditFocusLost", ApplyLevelInputs)
 
-    local myLvBtn = CreateActionBtn(bar, 64, 20, "Benim Lv", function()
+    local myLvBtn = CreateActionBtn(bar, 58, 20, "1 - Lv", function()
         local okL, pLvl = ns:SafeGlobal("UnitLevel", "player")
         local lv = (okL and ns:IsSafeNumber(pLvl) and pLvl > 0) and pLvl or 60
-        minLvlFilter = math.max(1, lv - 10)
+        minLvlFilter = 1
         maxLvlFilter = lv
         minBox:SetText(tostring(minLvlFilter))
         maxBox:SetText(tostring(maxLvlFilter))
@@ -1198,42 +1683,53 @@ local function EnsureMainFrame()
     end)
     myLvBtn:SetPoint("LEFT", maxBg, "RIGHT", 6, 0)
 
-    local sortBtn = CreateActionBtn(bar, 92, 20, "Fiyat (Ucuz)", function()
-        if not ns.db then return end
-        local cur = ns.db.gearSortMode or "price_asc"
-        if cur == "price" or cur == "price_asc" then
-            ns.db.gearSortMode = "price_desc"
-        elseif cur == "price_desc" then
-            ns.db.gearSortMode = "ilvl"
-        else
-            ns.db.gearSortMode = "price_asc"
+    local sortCombo = CreateComboBox(bar, 122, 20,
+        function()
+            return {
+                { value = "price_asc",  label = "Price: Low -> High" },
+                { value = "price_desc", label = "Price: High -> Low" },
+                { value = "ilvl",       label = "iLvl: High -> Low" },
+            }
+        end,
+        function()
+            local cur = (ns.db and ns.db.gearSortMode) or "price_asc"
+            if cur == "price" then return "price_asc" end
+            return cur
+        end,
+        function(val)
+            if ns.db then ns.db.gearSortMode = val end
+            GearAdvisor:RefreshAll()
         end
-        GearAdvisor:RefreshAll()
-    end)
-    sortBtn:SetPoint("LEFT", myLvBtn, "RIGHT", 6, 0)
-    f.sortBtn = sortBtn
+    )
+    sortCombo:SetPoint("LEFT", myLvBtn, "RIGHT", 6, 0)
+    f.sortBtn = sortCombo
 
-    local upgFilterBtn = CreateActionBtn(bar, 92, 20, "Yukselt: Tumu", function()
+    local upgFilterBtn = CreateActionBtn(bar, 82, 20, "Only +iLvl", function()
         onlyUpgradesFilter = not onlyUpgradesFilter
         GearAdvisor:RefreshAll()
     end)
-    upgFilterBtn:SetPoint("LEFT", sortBtn, "RIGHT", 6, 0)
+    upgFilterBtn:SetPoint("LEFT", sortCombo, "RIGHT", 6, 0)
     f.upgFilterBtn = upgFilterBtn
 
-    local qualBtn = CreateActionBtn(bar, 76, 20, "Kalite: Yesil+", function()
-        if minQualityFilter == 2 then
-            minQualityFilter = 3
-        elseif minQualityFilter == 3 then
-            minQualityFilter = 4
-        else
-            minQualityFilter = 2
+    local qualCombo = CreateComboBox(bar, 96, 20,
+        function()
+            return {
+                { value = 0, label = "Quality: All" },
+                { value = 2, label = "Uncommon+" },
+                { value = 3, label = "Rare+" },
+                { value = 4, label = "Epic+" },
+            }
+        end,
+        function() return minQualityFilter end,
+        function(val)
+            minQualityFilter = val
+            GearAdvisor:RefreshAll()
         end
-        GearAdvisor:RefreshAll()
-    end)
-    qualBtn:SetPoint("LEFT", upgFilterBtn, "RIGHT", 6, 0)
-    f.qualBtn = qualBtn
+    )
+    qualCombo:SetPoint("LEFT", upgFilterBtn, "RIGHT", 6, 0)
+    f.qualBtn = qualCombo
 
-    local scanBtn = CreateActionBtn(bar, 74, 22, "AH Tara", function()
+    local scanBtn = CreateActionBtn(bar, 72, 22, "AH Tara", function()
         GearAdvisor:StartAHScan()
     end)
     scanBtn:SetPoint("RIGHT", bar, "RIGHT", -8, 0)
@@ -1388,9 +1884,11 @@ local function EnsureMainFrame()
         sBtn.arrowBtn = arrowBtn
 
         local function OnSelectSlot()
+            CloseComboMenu()
             selectedSlotID = def.slotID
             weaponHandFilter = "ALL"
             weaponSubFilter = -1
+            armorTypeFilter = "CLASS"
             showClassPrefs = false
             GearAdvisor:RefreshAll()
         end
@@ -1453,7 +1951,7 @@ local function EnsureMainFrame()
     searchRow:SetHeight(24)
     f.searchRow = searchRow
 
-    local searchBox, searchBg = CreateCleanInput(searchRow, 236, 20, false, 48, "Esya adi veya efsun (orn: sta str)...")
+    local searchBox, searchBg = CreateCleanInput(searchRow, 286, 20, false, 48, "Item name or stat (e.g. sta str)...")
     searchBg:SetPoint("LEFT", searchRow, "LEFT", 0, 0)
     searchBox:HookScript("OnTextChanged", function(selfE)
         local txt = selfE:GetText() or ""
@@ -1464,25 +1962,20 @@ local function EnsureMainFrame()
     end)
     f.searchBox = searchBox
 
-    local priceSortBtn = CreateActionBtn(searchRow, 118, 20, "Fiyat: Az -> Cok", function()
-        if not ns.db then return end
-        local cur = ns.db.gearSortMode or "price_asc"
-        if cur == "price" or cur == "price_asc" then
-            ns.db.gearSortMode = "price_desc"
-        elseif cur == "price_desc" then
-            ns.db.gearSortMode = "ilvl"
-        else
-            ns.db.gearSortMode = "price_asc"
-        end
-        GearAdvisor:RefreshAll()
+    local auctSyncBtn = CreateActionBtn(searchRow, 74, 20, "Auctionator", function()
+        TryImportExternalAHData(false)
     end)
-    priceSortBtn:SetPoint("LEFT", searchBg, "RIGHT", 6, 0)
-    f.priceSortBtn = priceSortBtn
+    auctSyncBtn:SetPoint("LEFT", searchBg, "RIGHT", 5, 0)
+    f.auctSyncBtn = auctSyncBtn
 
-    local clearFilterBtn = CreateActionBtn(searchRow, 44, 20, "Sifirla", function()
+    local clearFilterBtn = CreateActionBtn(searchRow, 46, 20, "Reset", function()
+        CloseComboMenu()
         searchQuery = ""
         weaponHandFilter = "ALL"
         weaponSubFilter = -1
+        armorTypeFilter = "CLASS"
+        minQualityFilter = 2
+        onlyUpgradesFilter = false
         wipe(selectedStats)
         searchBox:SetText("")
         GearAdvisor:RefreshAll()
@@ -1523,11 +2016,11 @@ local function EnsureMainFrame()
         sxStat = sxStat + sd.w + 3
     end
 
-    -- Dinamik Silah / Ikincil Siniflandirma Seridi (Slot 16 & 17 secilince acilir)
+    -- Dinamik ComboBox Filtre Seridi (Silahlar: Slot/Hand + Weapon Type | Zirhlar: Armor Type)
     local weaponBar = CreateFrame("Frame", nil, rightPanel, "BackdropTemplate")
     weaponBar:SetPoint("TOPLEFT", statBar, "BOTTOMLEFT", 0, -4)
     weaponBar:SetPoint("TOPRIGHT", statBar, "BOTTOMRIGHT", 0, -4)
-    weaponBar:SetHeight(52)
+    weaponBar:SetHeight(28)
     weaponBar:SetBackdrop({
         bgFile = WHITE_TEX,
         edgeFile = WHITE_TEX,
@@ -1538,6 +2031,67 @@ local function EnsureMainFrame()
     weaponBar:SetBackdropBorderColor(cr, cg, cb, 0.35)
     weaponBar:Hide()
     f.weaponBar = weaponBar
+
+    local handLbl = weaponBar:CreateFontString(nil, "OVERLAY")
+    StyleFont(handLbl, 10, 0.72, 0.80, 0.90)
+    handLbl:SetPoint("LEFT", weaponBar, "LEFT", 8, 0)
+    handLbl:SetText("Slot:")
+    f.handLbl = handLbl
+
+    local handCombo = CreateComboBox(weaponBar, 146, 20,
+        function() return f._handComboOpts or {} end,
+        function() return weaponHandFilter end,
+        function(val)
+            weaponHandFilter = val
+            weaponSubFilter = -1
+            GearAdvisor:RefreshAll()
+        end
+    )
+    handCombo:SetPoint("LEFT", handLbl, "RIGHT", 5, 0)
+    f.handCombo = handCombo
+
+    local subLbl = weaponBar:CreateFontString(nil, "OVERLAY")
+    StyleFont(subLbl, 10, 0.72, 0.80, 0.90)
+    subLbl:SetPoint("LEFT", handCombo, "RIGHT", 10, 0)
+    subLbl:SetText("Type:")
+    f.subLbl = subLbl
+
+    local subCombo = CreateComboBox(weaponBar, 178, 20,
+        function() return f._subComboOpts or {} end,
+        function() return weaponSubFilter end,
+        function(val)
+            weaponSubFilter = val
+            GearAdvisor:RefreshAll()
+        end
+    )
+    subCombo:SetPoint("LEFT", subLbl, "RIGHT", 5, 0)
+    f.subCombo = subCombo
+
+    local armorLbl = weaponBar:CreateFontString(nil, "OVERLAY")
+    StyleFont(armorLbl, 10, 0.72, 0.80, 0.90)
+    armorLbl:SetPoint("LEFT", weaponBar, "LEFT", 8, 0)
+    armorLbl:SetText("Armor Type:")
+    f.armorLbl = armorLbl
+
+    local armorCombo = CreateComboBox(weaponBar, 160, 20,
+        function()
+            return {
+                { value = "CLASS", label = "Class Default" },
+                { value = "ALL",   label = "All Armor" },
+                { value = 1,       label = "Cloth" },
+                { value = 2,       label = "Leather" },
+                { value = 3,       label = "Mail" },
+                { value = 4,       label = "Plate" },
+            }
+        end,
+        function() return armorTypeFilter end,
+        function(val)
+            armorTypeFilter = val
+            GearAdvisor:RefreshAll()
+        end
+    )
+    armorCombo:SetPoint("LEFT", armorLbl, "RIGHT", 6, 0)
+    f.armorCombo = armorCombo
 
     local scroll = CreateFrame("ScrollFrame", "QuestGoToZGearScroll", rightPanel)
     scroll:SetPoint("TOPLEFT", statBar, "BOTTOMLEFT", 0, -6)
@@ -1726,7 +2280,7 @@ local function EnsureMainFrame()
             filterInitialized = true
             local okL, pLvl = ns:SafeGlobal("UnitLevel", "player")
             local lv = (okL and ns:IsSafeNumber(pLvl) and pLvl > 0) and pLvl or 60
-            minLvlFilter = math.max(1, lv - 10)
+            minLvlFilter = 1
             maxLvlFilter = lv
             f.minBox:SetText(tostring(minLvlFilter))
             f.maxBox:SetText(tostring(maxLvlFilter))
@@ -1740,9 +2294,12 @@ local function EnsureMainFrame()
             for _ in pairs(st.items) do hasAny = true; break end
         end
         if not hasAny then
-            TryImportExternalAHData()
+            TryImportExternalAHData(true)
         end
         GearAdvisor:RefreshAll()
+    end)
+    f:SetScript("OnHide", function()
+        CloseComboMenu()
     end)
 
     f:Hide()
@@ -1830,14 +2387,27 @@ local function GetOrCreateListRow(parent, idx)
         if mainFrame and mainFrame.model and type(mainFrame.model.TryOn) == "function" then
             pcall(mainFrame.model.TryOn, mainFrame.model, item.link)
         end
-        -- 2) AH aciksa dogrudan AH'de o esyayi ara!
-        if _G.AuctionHouseFrame and _G.AuctionHouseFrame:IsShown() and _G.C_AuctionHouse and type(_G.C_AuctionHouse.SendBrowseQuery) == "function" then
-            pcall(_G.C_AuctionHouse.SendBrowseQuery, {
-                searchString = item.name or "",
-                sorts = {},
-                filters = {},
-            })
-            ns:Print("AH'de araniyor: " .. (item.link or item.name or ""))
+        -- 2) AH aciksa dogrudan Auctionator (varsa) veya Blizzard AH'de o esyayi ara!
+        if _G.AuctionHouseFrame and _G.AuctionHouseFrame:IsShown() then
+            local searchedViaAuct = false
+            if type(_G.Auctionator) == "table" and type(_G.Auctionator.API) == "table"
+                and type(_G.Auctionator.API.v1) == "table"
+                and type(_G.Auctionator.API.v1.MultiSearchExact) == "function"
+                and ns:IsSafeString(item.name) and item.name ~= "" then
+                local okA = pcall(_G.Auctionator.API.v1.MultiSearchExact, "QuestGoToZ", { item.name })
+                if okA then
+                    searchedViaAuct = true
+                    ns:Print("Auctionator'da araniyor: " .. (item.link or item.name))
+                end
+            end
+            if not searchedViaAuct and _G.C_AuctionHouse and type(_G.C_AuctionHouse.SendBrowseQuery) == "function" then
+                pcall(_G.C_AuctionHouse.SendBrowseQuery, {
+                    searchString = item.name or "",
+                    sorts = {},
+                    filters = {},
+                })
+                ns:Print("AH'de araniyor: " .. (item.link or item.name or ""))
+            end
         end
     end)
 
@@ -2066,8 +2636,9 @@ local function RefreshWeaponFilterBar()
     local wb = mainFrame.weaponBar
     local isWeapon = (selectedSlotID == 16)
     local isOffhand = (selectedSlotID == 17)
+    local isArmorSlot = not (isWeapon or isOffhand or selectedSlotID == 2 or selectedSlotID == 15 or selectedSlotID == 11 or selectedSlotID == 12 or selectedSlotID == 13 or selectedSlotID == 14)
 
-    if not (isWeapon or isOffhand) then
+    if not (isWeapon or isOffhand or isArmorSlot) then
         wb:Hide()
         mainFrame.scroll:ClearAllPoints()
         mainFrame.scroll:SetPoint("TOPLEFT", mainFrame.statBar, "BOTTOMLEFT", 0, -6)
@@ -2075,54 +2646,70 @@ local function RefreshWeaponFilterBar()
         return
     end
 
-    local _, rule, _, cr, cg, cb = GetPlayerClassInfo()
+    local _, rule = GetPlayerClassInfo()
     local prefs = GetClassPrefs(false)
 
-    -- 1. Satir: El Tipi / Ikincil Kategorileri (sadece sinifin takabildikleri)
-    local handOptions = { { key = "ALL", label = "Tumu" } }
-    if isWeapon then
-        if rule.can1H then table.insert(handOptions, { key = "1H", label = "Tek El (1H)" }) end
-        if rule.can2H then table.insert(handOptions, { key = "2H", label = "Cift El (2H)" }) end
-        if rule.canRanged then table.insert(handOptions, { key = "RANGED", label = "Menzilli" }) end
-    else
-        if rule.canDualWield then table.insert(handOptions, { key = "1H", label = "Tek El (OH)" }) end
-        if rule.canShield then table.insert(handOptions, { key = "SHIELD", label = "Kalkan" }) end
-        if rule.canHoldable then table.insert(handOptions, { key = "HOLDABLE", label = "Off-Hand" }) end
+    if isArmorSlot then
+        mainFrame.handLbl:Hide()
+        mainFrame.handCombo:Hide()
+        mainFrame.subLbl:Hide()
+        mainFrame.subCombo:Hide()
+        mainFrame.armorLbl:Show()
+        mainFrame.armorCombo:Show()
+
+        local armorLabels = {
+            CLASS = "Class Default",
+            ALL = "All Armor",
+            [1] = "Cloth",
+            [2] = "Leather",
+            [3] = "Mail",
+            [4] = "Plate",
+        }
+        mainFrame.armorCombo.label:SetText(armorLabels[armorTypeFilter] or "Class Default")
+        wb:SetHeight(28)
+        wb:Show()
+        mainFrame.scroll:ClearAllPoints()
+        mainFrame.scroll:SetPoint("TOPLEFT", wb, "BOTTOMLEFT", 0, -6)
+        mainFrame.scroll:SetPoint("BOTTOMRIGHT", mainFrame.rightPanel, "BOTTOMRIGHT", -8, 26)
+        return
     end
 
-    local xPos = 6
-    for i = 1, math.max(#handOptions, #handFilterBtns) do
-        local opt = handOptions[i]
-        local btn = handFilterBtns[i]
-        if opt then
-            local w = math.max(52, #opt.label * 7 + 14)
-            if not btn then
-                btn = CreateActionBtn(wb, w, 19, opt.label, nil)
-                handFilterBtns[i] = btn
-            else
-                btn:SetSize(w, 19)
-                btn.label:SetText(opt.label)
-            end
-            btn:ClearAllPoints()
-            btn:SetPoint("TOPLEFT", wb, "TOPLEFT", xPos, -5)
-            btn:SetScript("OnClick", function()
-                weaponHandFilter = opt.key
-                weaponSubFilter = -1
-                GearAdvisor:RefreshAll()
-            end)
-            SetChipVisual(btn, weaponHandFilter == opt.key, cr, cg, cb)
-            btn:Show()
-            xPos = xPos + w + 4
-        elseif btn then
-            btn:Hide()
+    -- Silah / Ikincil slotlari: WoW terimli 2 ComboBox (Slot + Weapon Type)
+    mainFrame.armorLbl:Hide()
+    mainFrame.armorCombo:Hide()
+    mainFrame.handLbl:Show()
+    mainFrame.handCombo:Show()
+
+    local handOpts = { { value = "ALL", label = "All" } }
+    if isWeapon then
+        if rule.can1H then
+            table.insert(handOpts, { value = "1H", label = "One-Hand" })
+            table.insert(handOpts, { value = "MAINHAND", label = "Main Hand" })
+        end
+        if rule.can2H then table.insert(handOpts, { value = "2H", label = "Two-Hand" }) end
+        if rule.canRanged then table.insert(handOpts, { value = "RANGED", label = "Ranged" }) end
+    else
+        if rule.canDualWield then
+            table.insert(handOpts, { value = "1H", label = "One-Hand" })
+            table.insert(handOpts, { value = "OFFHAND", label = "Off-Hand" })
+        end
+        if rule.canShield then table.insert(handOpts, { value = "SHIELD", label = "Shield" }) end
+        if rule.canHoldable then table.insert(handOpts, { value = "HOLDABLE", label = "Held In Off-hand" }) end
+    end
+    mainFrame._handComboOpts = handOpts
+
+    local curHandLbl = "All"
+    for i = 1, #handOpts do
+        if handOpts[i].value == weaponHandFilter then
+            curHandLbl = handOpts[i].label
+            break
         end
     end
+    mainFrame.handCombo.label:SetText(curHandLbl)
 
-    -- 2. Satir: Silah Alt Turleri (sadece sinifin takabildigi ve secili el tipine uyanlar)
-    local subOptions = {}
-    local showSubRow = isWeapon or (isOffhand and rule.canDualWield and (weaponHandFilter == "ALL" or weaponHandFilter == "1H"))
-    if showSubRow then
-        table.insert(subOptions, { id = -1, label = "Tum Turler" })
+    local showSub = isWeapon or (isOffhand and rule.canDualWield and (weaponHandFilter == "ALL" or weaponHandFilter == "1H" or weaponHandFilter == "OFFHAND"))
+    if showSub then
+        local subOpts = { { value = -1, label = "All Types" } }
         local classWeapons = GetSortedClassWeapons(rule)
         for i = 1, #classWeapons do
             local cw = classWeapons[i]
@@ -2130,53 +2717,33 @@ local function RefreshWeaponFilterBar()
             local handMatch = true
             if isOffhand then
                 handMatch = (cw.info.hand == "1H")
+            elseif weaponHandFilter == "MAINHAND" then
+                handMatch = (cw.info.hand == "1H")
             elseif weaponHandFilter ~= "ALL" then
                 handMatch = (cw.info.hand == weaponHandFilter)
             end
             if allowedByPrefs and handMatch then
-                table.insert(subOptions, { id = cw.id, label = cw.info.short })
+                table.insert(subOpts, { value = cw.id, label = cw.info.name })
             end
         end
-    end
+        mainFrame._subComboOpts = subOpts
 
-    local sx = 6
-    local sy = -28
-    local maxW = 406
-    local rowsUsed = 1
-    for i = 1, math.max(#subOptions, #subFilterBtns) do
-        local opt = subOptions[i]
-        local btn = subFilterBtns[i]
-        if opt then
-            local w = math.max(46, #opt.label * 6.5 + 12)
-            if sx + w > maxW then
-                sx = 6
-                sy = sy - 21
-                rowsUsed = rowsUsed + 1
+        local curSubLbl = "All Types"
+        for i = 1, #subOpts do
+            if subOpts[i].value == weaponSubFilter then
+                curSubLbl = subOpts[i].label
+                break
             end
-            if not btn then
-                btn = CreateActionBtn(wb, w, 18, opt.label, nil)
-                btn.label:SetFont(FONT_MAIN, 10, "")
-                subFilterBtns[i] = btn
-            else
-                btn:SetSize(w, 18)
-                btn.label:SetText(opt.label)
-            end
-            btn:ClearAllPoints()
-            btn:SetPoint("TOPLEFT", wb, "TOPLEFT", sx, sy)
-            btn:SetScript("OnClick", function()
-                weaponSubFilter = opt.id
-                GearAdvisor:RefreshAll()
-            end)
-            SetChipVisual(btn, weaponSubFilter == opt.id, 0.35, 0.85, 1.0)
-            btn:Show()
-            sx = sx + w + 4
-        elseif btn then
-            btn:Hide()
         end
+        mainFrame.subCombo.label:SetText(curSubLbl)
+        mainFrame.subLbl:Show()
+        mainFrame.subCombo:Show()
+    else
+        mainFrame.subLbl:Hide()
+        mainFrame.subCombo:Hide()
     end
 
-    local barH = (#subOptions > 0) and (30 + rowsUsed * 21) or 29
-    wb:SetHeight(barH)
+    wb:SetHeight(28)
     wb:Show()
 
     mainFrame.scroll:ClearAllPoints()
@@ -2414,45 +2981,47 @@ function GearAdvisor:RefreshAll()
 
     local sortMode = (ns.db and ns.db.gearSortMode) or "price_asc"
     if sortMode == "price" or sortMode == "price_asc" then
-        mainFrame.sortBtn.label:SetText("Fiyat: Az->Cok")
-        if mainFrame.priceSortBtn then
-            mainFrame.priceSortBtn.label:SetText("Fiyat: Az -> Cok")
-            SetChipVisual(mainFrame.priceSortBtn, true, 1.0, 0.82, 0.25)
-        end
+        mainFrame.sortBtn.label:SetText("Price: Low -> High")
     elseif sortMode == "price_desc" then
-        mainFrame.sortBtn.label:SetText("Fiyat: Cok->Az")
-        if mainFrame.priceSortBtn then
-            mainFrame.priceSortBtn.label:SetText("Fiyat: Cok -> Az")
-            SetChipVisual(mainFrame.priceSortBtn, true, 1.0, 0.55, 0.25)
-        end
+        mainFrame.sortBtn.label:SetText("Price: High -> Low")
     else
-        mainFrame.sortBtn.label:SetText("Sirala: iLvl")
-        if mainFrame.priceSortBtn then
-            mainFrame.priceSortBtn.label:SetText("Sirala: iLvl")
-            SetChipVisual(mainFrame.priceSortBtn, true, 0.35, 0.82, 1.0)
-        end
+        mainFrame.sortBtn.label:SetText("iLvl: High -> Low")
     end
 
     if mainFrame.upgFilterBtn then
         if onlyUpgradesFilter then
-            mainFrame.upgFilterBtn.label:SetText("Sadece +iLvl")
+            mainFrame.upgFilterBtn.label:SetText("Only +iLvl")
             SetChipVisual(mainFrame.upgFilterBtn, true, 0.30, 0.95, 0.50)
         else
-            mainFrame.upgFilterBtn.label:SetText("Yukselt: Tumu")
+            mainFrame.upgFilterBtn.label:SetText("Only +iLvl")
             SetChipVisual(mainFrame.upgFilterBtn, false)
         end
     end
 
     if mainFrame.qualBtn then
         if minQualityFilter == 4 then
-            mainFrame.qualBtn.label:SetText("Kalite: Mor+")
-            SetChipVisual(mainFrame.qualBtn, true, 0.72, 0.32, 1.0)
+            mainFrame.qualBtn.label:SetText("Epic+")
         elseif minQualityFilter == 3 then
-            mainFrame.qualBtn.label:SetText("Kalite: Mavi+")
-            SetChipVisual(mainFrame.qualBtn, true, 0.20, 0.65, 1.0)
+            mainFrame.qualBtn.label:SetText("Rare+")
+        elseif minQualityFilter == 2 then
+            mainFrame.qualBtn.label:SetText("Uncommon+")
         else
-            mainFrame.qualBtn.label:SetText("Kalite: Yesil+")
-            SetChipVisual(mainFrame.qualBtn, false)
+            mainFrame.qualBtn.label:SetText("Quality: All")
+        end
+    end
+
+    if mainFrame.auctSyncBtn then
+        local hasAuct = IsAuctionatorLoaded()
+        SetChipVisual(mainFrame.auctSyncBtn, hasAuct, 0.25, 0.85, 0.50)
+        mainFrame.auctSyncBtn.label:SetText(hasAuct and "Auctionator" or "No Auct.")
+    end
+
+    if mainFrame.scanBtn then
+        local ahOpenNow = (_G.AuctionHouseFrame and _G.AuctionHouseFrame:IsShown()) and true or false
+        if ahOpenNow then
+            SetChipVisual(mainFrame.scanBtn, true, 0.25, 0.88, 0.50)
+        else
+            SetChipVisual(mainFrame.scanBtn, false)
         end
     end
 
@@ -2463,16 +3032,18 @@ function GearAdvisor:RefreshAll()
     end
     if not scanActive then
         if totalCached > 0 then
-            mainFrame.scanStatusText:SetText(string.format("%s | %d esya", FormatAge(store.t), totalCached))
+            local srcTag = (store.source and store.source ~= "") and (" [" .. store.source .. "]") or ""
+            mainFrame.scanStatusText:SetText(string.format("%s | %d%s", FormatAge(store.t), totalCached, srcTag))
         else
-            mainFrame.scanStatusText:SetText("AH'de 'AH Tara'ya basin")
+            mainFrame.scanStatusText:SetText("AH acip 'AH Tara' basin")
         end
     end
 
-    -- 1) Sol 16 slotu, ort. iLvl ve yesil yukseltme oklarini guncelle
+    -- 1) Sol 16 slotu, ort. iLvl ve yesil yukseltme oklarini TEK GECISTE (O(N)) hesapla
     local totalIlvl = 0
     local equippedCount = 0
     local upgradeSlotCount = 0
+    local equippedIlvlBySlot = {}
 
     for i = 1, #SLOT_DEFS do
         local def = SLOT_DEFS[i]
@@ -2488,21 +3059,55 @@ function GearAdvisor:RefreshAll()
                     sBtn.ilvlBg:Show()
                     totalIlvl = totalIlvl + eq.ilvl
                     equippedCount = equippedCount + 1
+                    equippedIlvlBySlot[def.slotID] = eq.ilvl
                 else
                     sBtn.ilvlTxt:SetText("")
                     sBtn.ilvlBg:Hide()
+                    equippedIlvlBySlot[def.slotID] = 0
                 end
             else
                 sBtn.icon:SetTexture(def.emptyTex)
                 sBtn:SetBackdropBorderColor(1.0, 1.0, 1.0, 0.18)
                 sBtn.ilvlTxt:SetText("")
                 sBtn.ilvlBg:Hide()
+                equippedIlvlBySlot[def.slotID] = 0
             end
-
             sBtn.selBorder:SetShown(def.slotID == selectedSlotID)
+        end
+    end
 
-            local ups = GetUpgradesForSlot(def.slotID, true, false)
-            if #ups > 0 then
+    -- Tek geciste hangi slotlarda daha yuksek iLvl yukseltme oldugunu bul (16x tam tarama & sort yerine!)
+    local hasUpgradeBySlot = {}
+    if store and type(store.items) == "table" then
+        local remainingSlots = #SLOT_DEFS
+        for _, item in pairs(store.items) do
+            if remainingSlots <= 0 then break end
+            if type(item) == "table" then
+                local req = item.reqLvl or 0
+                local qual = item.quality or 1
+                local ilvl = item.ilvl or 0
+                if ilvl > 0 and qual >= minQualityFilter and req <= maxLvlFilter and (req >= minLvlFilter or (req == 0 and minLvlFilter <= 1)) then
+                    local loc = item.equipLoc
+                    for i = 1, #SLOT_DEFS do
+                        local def = SLOT_DEFS[i]
+                        local sid = def.slotID
+                        if not hasUpgradeBySlot[sid] and def.equipLocs[loc] and ilvl > (equippedIlvlBySlot[sid] or 0) then
+                            if IsItemUsableForPlayer(item, sid, false) then
+                                hasUpgradeBySlot[sid] = true
+                                remainingSlots = remainingSlots - 1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    for i = 1, #SLOT_DEFS do
+        local def = SLOT_DEFS[i]
+        local sBtn = slotButtons[def.slotID]
+        if sBtn then
+            if hasUpgradeBySlot[def.slotID] then
                 upgradeSlotCount = upgradeSlotCount + 1
                 sBtn.arrowBtn:Show()
             else
@@ -2557,11 +3162,16 @@ function GearAdvisor:RefreshAll()
     end
 
     mainFrame.emptyListTxt:Hide()
-    local maxShow = math.min(#items, 70)
+    local maxShow = math.min(#items, 150)
+    local lazyLoadRequested = 0
     for i = 1, math.max(maxShow, #listRows) do
         local row = (i <= maxShow) and GetOrCreateListRow(mainFrame.scrollChild, i) or listRows[i]
         local item = (i <= maxShow) and items[i] or nil
         if row and item then
+            if lazyLoadRequested < 15 and item.id and ((item.ilvl or 0) <= 0 or (type(item.name) == "string" and item.name:sub(1, 6) == "Item #")) then
+                lazyLoadRequested = lazyLoadRequested + 1
+                ns:TrySafeC("C_Item", "RequestLoadItemDataByID", item.id)
+            end
             row.item = item
             row:ClearAllPoints()
             row:SetPoint("TOPLEFT", mainFrame.scrollChild, "TOPLEFT", 0, -((i - 1) * 48))
@@ -2720,23 +3330,105 @@ function GearAdvisor:RefreshButtons()
     end
 end
 
+local function HookAuctionatorEvents()
+    if auctionatorHooked then return end
+    if type(_G.Auctionator) ~= "table" or type(_G.Auctionator.EventBus) ~= "table"
+        or type(_G.Auctionator.EventBus.Register) ~= "function" then
+        return
+    end
+    local events = {}
+    if type(_G.Auctionator.FullScan) == "table" and type(_G.Auctionator.FullScan.Events) == "table" then
+        if _G.Auctionator.FullScan.Events.ScanComplete then
+            table.insert(events, _G.Auctionator.FullScan.Events.ScanComplete)
+        end
+    end
+    if type(_G.Auctionator.IncrementalScan) == "table" and type(_G.Auctionator.IncrementalScan.Events) == "table" then
+        if _G.Auctionator.IncrementalScan.Events.ScanComplete then
+            table.insert(events, _G.Auctionator.IncrementalScan.Events.ScanComplete)
+        end
+    end
+    if #events == 0 then return end
+
+    auctionatorHooked = true
+    local listener = {
+        ReceiveEvent = function()
+            if scanActive then return end
+            local imp = TryImportExternalAHData(true)
+            if imp > 0 and mainFrame and mainFrame:IsShown() then
+                GearAdvisor:RefreshAll()
+            end
+        end,
+    }
+    pcall(_G.Auctionator.EventBus.Register, _G.Auctionator.EventBus, listener, events)
+end
+
 local evFrame = CreateFrame("Frame")
 evFrame:RegisterEvent("REPLICATE_ITEM_LIST_UPDATE")
+evFrame:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+evFrame:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_ADDED")
+evFrame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
 evFrame:RegisterEvent("AUCTION_HOUSE_SHOW")
 evFrame:RegisterEvent("AUCTION_HOUSE_CLOSED")
 evFrame:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
-evFrame:SetScript("OnEvent", function(_, event)
-    if event == "REPLICATE_ITEM_LIST_UPDATE" then
-        BeginReadingReplicateData()
+evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
+    if event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then
+        OnBrowseResultsEvent()
+    elseif event == "REPLICATE_ITEM_LIST_UPDATE" then
+        if scanMode ~= "browse" then
+            BeginReadingReplicateData()
+        end
+    elseif event == "GET_ITEM_INFO_RECEIVED" then
+        local itemID = arg1
+        if arg2 and ns:IsSafeNumber(itemID) and itemID > 0 then
+            local bucket = pendingItemByID[itemID]
+            if type(bucket) == "table" then
+                pendingItemByID[itemID] = nil
+                local updatedAny = false
+                for _, it in pairs(bucket) do
+                    local okInfo, iName, iLink, iQual, iLvl, reqLvl = ns:TrySafeC("C_Item", "GetItemInfo", it.link or itemID)
+                    if okInfo and ns:IsSafeString(iName) then
+                        it.name = iName
+                        if ns:IsSafeString(iLink) then it.link = iLink end
+                        if ns:IsSafeNumber(iQual) then it.quality = iQual end
+                        local rIlvl = GetSafeItemLevel(it.link)
+                        if rIlvl > 0 then it.ilvl = rIlvl elseif ns:IsSafeNumber(iLvl) and iLvl > 0 then it.ilvl = math.floor(iLvl) end
+                        if ns:IsSafeNumber(reqLvl) then it.reqLvl = reqLvl end
+                        updatedAny = true
+                    end
+                end
+                if updatedAny and mainFrame and mainFrame:IsShown() and not itemRefreshPending then
+                    itemRefreshPending = true
+                    if _G.C_Timer and type(_G.C_Timer.After) == "function" then
+                        _G.C_Timer.After(0.35, function()
+                            itemRefreshPending = false
+                            if mainFrame and mainFrame:IsShown() then GearAdvisor:RefreshAll() end
+                        end)
+                    else
+                        itemRefreshPending = false
+                        GearAdvisor:RefreshAll()
+                    end
+                end
+            end
+        end
     elseif event == "AUCTION_HOUSE_SHOW" then
+        HookAuctionatorEvents()
         if not ns:IsInCombat() and _G.AuctionHouseFrame then
             local b = EnsureAHScanButton()
             b:ClearAllPoints()
             b:SetPoint("TOPRIGHT", _G.AuctionHouseFrame, "TOPRIGHT", -34, -2)
             b:Show()
         end
+        if mainFrame and mainFrame:IsShown() then
+            GearAdvisor:RefreshAll()
+        end
     elseif event == "AUCTION_HOUSE_CLOSED" then
+        if scanActive and scanMode == "browse" then
+            FinishScan("AH kapatildi — o ana kadar bulunan esyalar kaydedildi.")
+        end
         if ahScanBtn then ahScanBtn:Hide() end
+        if mainFrame and mainFrame:IsShown() then
+            GearAdvisor:RefreshAll()
+        end
     elseif event == "PLAYER_EQUIPMENT_CHANGED" then
         if mainFrame and mainFrame:IsShown() then
             GearAdvisor:RefreshAll()
@@ -2747,6 +3439,7 @@ end)
 ns:RegisterCallback("PLAYER_LOGIN", function()
     CreateMinimapButton()
     GearAdvisor:RefreshButtons()
+    HookAuctionatorEvents()
 
     if type(_G.CharacterFrame) == "table" and type(_G.CharacterFrame.HookScript) == "function" then
         _G.CharacterFrame:HookScript("OnShow", function()

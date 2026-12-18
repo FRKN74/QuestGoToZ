@@ -373,7 +373,7 @@ local function CreateConfigFrame()
     -- =================================================================
     local p1 = panels[1]
 
-    local modBox = CreateGroupBox(p1, "Ana Moduller (Ac / Kapat)", 0, 156)
+    local modBox = CreateGroupBox(p1, "Ana Moduller (Ac / Kapat)", 0, 176)
     CreateCheckbox(f, modBox, "Gorev Modulu (Tumu)", 10, -26,
         function() return ns.db.enableQuestModule ~= false end,
         function(v) ns.db.enableQuestModule = v end
@@ -397,6 +397,13 @@ local function CreateConfigFrame()
         function() return ns.db.showSessionTracker end,
         function(v) ns.db.showSessionTracker = v end
     )
+    CreateCheckbox(f, modBox, "Gorev Mob Takibi (Kes/Topla)", 10, -146,
+        function() return ns.db.showQuestMobBadges ~= false end,
+        function(v)
+            ns.db.showQuestMobBadges = v
+            if ns.QuestMobs then ns.QuestMobs:RefreshAllNameplates() end
+        end
+    )
 
     CreateCheckbox(f, modBox, "Gorev listesini goster", 206, -26,
         function() return ns.db.showQuestList ~= false end,
@@ -418,18 +425,22 @@ local function CreateConfigFrame()
         function() return ns.db.locked end,
         function(v) ns.db.locked = v end
     )
+    CreateCheckbox(f, modBox, "Slotta Parti Gorevi (Tooltip)", 206, -146,
+        function() return ns.db.showPartyMobTooltip ~= false end,
+        function(v) ns.db.showPartyMobTooltip = v end
+    )
 
-    local lookBox = CreateGroupBox(p1, "Gorunum", -164, 74)
+    local lookBox = CreateGroupBox(p1, "Gorunum", -182, 68)
     CreateSlider(f, lookBox, "QuestGoToZAlphaSlider", "Panel Opakligi",
-        10, 95, 5, 16, -38, 240, "%",
+        10, 95, 5, 16, -36, 240, "%",
         function() return ns.db.panelAlpha or 35 end,
         function(v) ns.db.panelAlpha = v end
     )
 
-    local profBox = CreateGroupBox(p1, "Profiller", -246, 70)
+    local profBox = CreateGroupBox(p1, "Profiller", -256, 66)
     local profLabel = profBox:CreateFontString(nil, "OVERLAY")
     StyleFont(profLabel, 12, 0.90, 0.94, 1.0)
-    profLabel:SetPoint("TOPLEFT", profBox, "TOPLEFT", 12, -36)
+    profLabel:SetPoint("TOPLEFT", profBox, "TOPLEFT", 12, -34)
     profLabel:SetText("Aktif Profil:")
 
     local profCycleBtn = CreateModernActionBtn(profBox, 146, 22, "Varsayilan", function()
@@ -470,7 +481,7 @@ local function CreateConfigFrame()
     end)
     delProfBtn:SetPoint("LEFT", newProfBtn, "RIGHT", 6, 0)
 
-    local cmdBox = CreateGroupBox(p1, "Hizli Komutlar", -324, 70)
+    local cmdBox = CreateGroupBox(p1, "Hizli Komutlar", -328, 68)
     local cmdInfo = cmdBox:CreateFontString(nil, "OVERLAY")
     StyleFont(cmdInfo, 11, 0.78, 0.84, 0.92)
     cmdInfo:SetPoint("TOPLEFT", cmdBox, "TOPLEFT", 12, -30)
@@ -503,13 +514,6 @@ local function CreateConfigFrame()
     CreateCheckbox(f, qListBox, "Bolge ilerlemesi (X/Y)", 10, -132,
         function() return ns.db.showZoneProgress end,
         function(v) ns.db.showZoneProgress = v end
-    )
-    CreateCheckbox(f, qListBox, "Dunya haritasi (M) pinleri", 10, -158,
-        function() return ns.db.showWorldMapPins end,
-        function(v)
-            ns.db.showWorldMapPins = v
-            if ns.Waypoint then ns.Waypoint:RefreshWorldMapCompletedCircles() end
-        end
     )
 
     CreateCheckbox(f, qListBox, "Hedef bitince teslim NPC", 206, -28,

@@ -1,4 +1,4 @@
-local _, ns = ...
+﻿local _, ns = ...
 
 local Waypoint = {}
 ns.Waypoint = Waypoint
@@ -2203,176 +2203,15 @@ local function EnsureWorldMapFilterUI()
 end
 
 function Waypoint:RefreshWorldMapCompletedCircles()
-    if ns:IsInCombat() then
-        ns:RunOutOfCombat("refresh_worldmap_pins", function()
-            Waypoint:RefreshWorldMapCompletedCircles()
-        end)
-        return
-    end
-    if not WorldMapFrame or not WorldMapFrame:IsShown() then
-        if wmFilterMenu then wmFilterMenu:Hide() end
-        return
-    end
-    EnsureWorldMapFilterUI()
-
-    local db = ns.db or ns.DEFAULTS
-    if db.enableQuestModule == false then
-        for i = 1, #worldMapPins do
-            worldMapPins[i]:Hide()
-        end
-        return
-    end
-    if type(WorldMapFrame.GetCanvas) ~= "function" or type(WorldMapFrame.GetMapID) ~= "function" then
-        return
-    end
-
-    local canvas = WorldMapFrame:GetCanvas()
-    local mapID = WorldMapFrame:GetMapID()
-    if not canvas or not ns:IsSafeNumber(mapID) then
-        return
-    end
-
-    if not worldMapOverlay then
-        worldMapOverlay = CreateFrame("Frame", "QuestGoToZWorldMapOverlay", canvas)
-        worldMapOverlay:SetAllPoints(canvas)
-        pcall(worldMapOverlay.SetFrameLevel, worldMapOverlay, math.max((canvas:GetFrameLevel() or 1) + 2200, 2200))
-        worldMapOverlay:EnableMouse(false)
-        worldMapOverlay:Show()
-    elseif worldMapOverlay:GetParent() ~= canvas then
-        worldMapOverlay:SetParent(canvas)
-        worldMapOverlay:SetAllPoints(canvas)
-        pcall(worldMapOverlay.SetFrameLevel, worldMapOverlay, math.max((canvas:GetFrameLevel() or 1) + 2200, 2200))
-        worldMapOverlay:Show()
-    end
-
-    local cw = canvas:GetWidth() or 0
-    local ch = canvas:GetHeight() or 0
-    if cw <= 0 or ch <= 0 then
-        return
-    end
-
-    local filters = GetMapFilters()
-    local rawQuestPts = self:CollectMapQuestPoints(mapID)
-    local points = {}
-    for i = 1, #rawQuestPts do
-        local pt = rawQuestPts[i]
-        if (pt.pinType == "active" and filters.quests_active)
-            or (pt.pinType == "completed" and filters.quests_completed)
-            or (pt.pinType == "available" and filters.quests_available)
-            or (pt.pinType == "locked" and filters.quests_locked) then
-            table.insert(points, pt)
-        end
-    end
-
-    local svcPts = CollectServicePinsForMap(mapID, filters)
-    for i = 1, #svcPts do
-        table.insert(points, svcPts[i])
-    end
-
-    for i = 1, #points do
-        local pt = points[i]
-        local pin = GetOrCreateWorldMapPin(i)
-        pin.pinData = pt
-        pin:ClearAllPoints()
-        pin:SetPoint("CENTER", canvas, "TOPLEFT", pt.x * cw, -pt.y * ch)
-        local isSelected = (ns.activeQuestID == pt.questID)
-
-        if pt.pinType == "service" then
-            pin:SetSize(18, 18)
-            pin.fill:Hide()
-            if isSelected then
-                pin.ring:SetSize(22, 22)
-                pin.ring:SetVertexColor(0.25, 1.0, 0.45, 0.75)
-                pin.ring:Show()
-            else
-                pin.ring:Hide()
-            end
-            pin.ring2:Hide()
-            pin.icon:SetSize(16, 16)
-            pin.icon:SetTexture(pt.serviceIcon)
-            pin.icon:SetVertexColor(1, 1, 1, 1)
-            if pt.serviceIcon and pt.serviceIcon:find("Interface\\Icons\\", 1, true) then
-                pin.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-            else
-                pin.icon:SetTexCoord(0, 1, 0, 1)
-            end
-            pin.icon:Show()
-        elseif pt.pinType == "completed" then
-            -- Sade, arkasiz altin teslim (?) ikonu
-            pin:SetSize(18, 18)
-            pin.fill:Hide()
-            if isSelected then
-                pin.ring:SetSize(22, 22)
-                pin.ring:SetVertexColor(0.20, 1.0, 0.45, 0.80)
-                pin.ring:Show()
-            else
-                pin.ring:Hide()
-            end
-            pin.ring2:Hide()
-            pin.icon:SetSize(16, 16)
-            pin.icon:SetTexture("Interface\\GossipFrame\\ActiveQuestIcon")
-            pin.icon:SetTexCoord(0, 1, 0, 1)
-            pin.icon:SetVertexColor(1, 1, 1, 1)
-            pin.icon:Show()
-        elseif pt.pinType == "available" then
-            -- Sade, arkasiz altin alinabilir (!) ikonu
-            pin:SetSize(18, 18)
-            pin.fill:Hide()
-            if isSelected then
-                pin.ring:SetSize(22, 22)
-                pin.ring:SetVertexColor(0.30, 0.90, 1.0, 0.80)
-                pin.ring:Show()
-            else
-                pin.ring:Hide()
-            end
-            pin.ring2:Hide()
-            pin.icon:SetSize(16, 16)
-            pin.icon:SetTexture("Interface\\GossipFrame\\AvailableQuestIcon")
-            pin.icon:SetTexCoord(0, 1, 0, 1)
-            pin.icon:SetVertexColor(1, 1, 1, 1)
-            pin.icon:Show()
-        elseif pt.pinType == "locked" then
-            -- Henuz acik olmayan / on kosullu zincir gorevi (parlak turkuaz/mavi !)
-            pin:SetSize(19, 19)
-            pin.fill:Hide()
-            pin.ring:SetSize(isSelected and 24 or 20, isSelected and 24 or 20)
-            pin.ring:SetVertexColor(0.15, 0.88, 1.0, isSelected and 0.95 or 0.65)
-            pin.ring:Show()
-            pin.ring2:Hide()
-            pin.icon:SetSize(17, 17)
-            pin.icon:SetTexture("Interface\\GossipFrame\\AvailableQuestIcon")
-            pin.icon:SetTexCoord(0, 1, 0, 1)
-            pin.icon:SetVertexColor(0.30, 0.94, 1.0, 1.0)
-            pin.icon:Show()
-        else
-            -- Tamamen saydam, arkasiz ve bordersiz (mob rozetiyle ayni el/kilic)
-            pin:SetSize(15, 15)
-            pin.fill:Hide()
-            pin.ring:Hide()
-            pin.ring2:Hide()
-            pin.icon:SetSize(14, 14)
-            pin.icon:SetTexCoord(0, 1, 0, 1)
-            if isSelected then
-                pin.icon:SetVertexColor(0.45, 1.0, 0.55, 1.0)
-            else
-                pin.icon:SetVertexColor(1.0, 1.0, 1.0, 1.0)
-            end
-            if pt.kind == "loot" or pt.kind == "object" then
-                pin.icon:SetTexture("Interface\\Cursor\\Pickup")
-            else
-                pin.icon:SetTexture("Interface\\Cursor\\Attack")
-            end
-            pin.icon:Show()
-        end
-
-        pin:Show()
-    end
-
-    for i = #points + 1, #worldMapPins do
-        worldMapPins[i].pinData = nil
+    -- Dunya haritasi (M) ikonlari ve filtre butonu kaldirildi (Questie kullanilacak)
+    if wmFilterMenu then wmFilterMenu:Hide() end
+    if wmFilterBtn then wmFilterBtn:Hide() end
+    if worldMapOverlay then worldMapOverlay:Hide() end
+    for i = 1, #worldMapPins do
         worldMapPins[i]:Hide()
     end
 end
+
 
 local function InstallWorldMapHooks()
     if worldMapHooked or not WorldMapFrame then

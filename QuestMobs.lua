@@ -6,35 +6,77 @@ ns.QuestMobs = QuestMobs
 -- Blizzard nameplate tablolarini taint etmemek icin rozetler harici tabloda tutulur
 local nameplateBadges = {}
 local activeUnits = {} -- [unit] = nameplate
+local activeMobQuestMap = {} -- [npcID] = { questID, questTitle, isLoot, progress, objectiveText }
+local activeMobQuestMapByName = {} -- [lowerName] = { questID, questTitle, isLoot, progress, objectiveText }
+local mobCacheDirty = true
+local partyMobQuestMap = {} -- [npcID] = { { questID, questTitle, isLoot, members = { { name, text } } }, ... }
+local partyMobQuestMapByName = {} -- [lowerName] = { ... }
+local partyMobCacheDirty = true
 
 local LINE_TYPE_QUEST_TITLE = Enum and Enum.TooltipDataLineType and Enum.TooltipDataLineType.QuestTitle
 local LINE_TYPE_QUEST_OBJECTIVE = Enum and Enum.TooltipDataLineType and Enum.TooltipDataLineType.QuestObjective
 
-local ICON_LOOT = "Interface\\Cursor\\Pickup" -- Toplama / slottan dusen esya icin el ikonu
-local ICON_KILL = "Interface\\Cursor\\Attack" -- Oldurme gorevi icin kilic ikonu
+local ICON_LOOT  = "Interface\\Cursor\\Pickup" -- Toplama / slottan dusen esya icin el ikonu
+local ICON_KILL  = "Interface\\Cursor\\Attack" -- Oldurme gorevi icin kilic ikonu
+local ICON_PARTY = "Interface\\Icons\\INV_Misc_GroupLooking" -- Gruptaki baska birine ait gorev ikonu
+
+-- Birim GUID'inden NPC ID cikarir (Creature-0-xxxx-xxxx-xxxx-NPCID-xxxx)
+local function GetUnitNpcID(unit)
+    local okGuid, guid = ns:SafeGlobal("UnitGUID", unit)
+    if not okGuid or not ns:IsSafeString(guid) then
+        return nil
+    end
+    local unitType, _, _, _, _, npcIDStr = strsplit("-", guid)
+    if unitType == "Creature" or unitType == "Vehicle" then
+        return tonumber(npcIDStr)
+    end
+    return nil
+end
+
+-- Hedef metninden sayi, tire ve bosluklari temizleyip saf hedef adini cikarir
+local function NormalizeObjectiveName(text)
+    if not ns:IsSafeString(text) then
+        return nil
+    end
+    local s = string.lower(text)
+    s = s:gsub("%d+%s*/%s*%d+", "")
+    s = s:gsub("%d+%s*%%", "")
+    s = s:gsub("[%:%-%(%)%.]", " ")
+    s = s:gsub("%s+", " ")
+    s = s:gsub("^%s+", ""):gsub("%s+$", "")
+    return (s ~= "") and s or nil
+end
 
 -- Gorev hedefinin esya dusurme/toplama (item/object) mi yoksa oldurme (monster) mi oldugunu belirler
-local function IsLootObjective(questID, objectiveText)
+local function IsLootObjective(questID, objectiveText, numFulfilled, numRequired)
     if ns:IsSafeNumber(questID) then
         local okObj, objectives = ns:TrySafeC("C_QuestLog", "GetQuestObjectives", questID)
         if okObj and type(objectives) == "table" then
+            local normTarget = NormalizeObjectiveName(objectiveText)
             local hasAnyItem = false
             local hasAnyMonster = false
+            local countMatchedType = nil
+
             for i = 1, #objectives do
                 local obj = objectives[i]
                 if type(obj) == "table" and not obj.finished then
                     local oType = obj.type
-                    -- Metin dogrudan eslesiyorsa kesin tipi dondur
-                    if ns:IsSafeString(objectiveText) and ns:IsSafeString(obj.text) then
-                        local a = string.lower(objectiveText)
-                        local b = string.lower(obj.text)
-                        if a == b or a:find(b, 1, true) or b:find(a, 1, true) then
+                    -- 1) Normalize edilmis hedef metni eslesiyorsa kesin tipi dondur
+                    if normTarget and ns:IsSafeString(obj.text) then
+                        local normObj = NormalizeObjectiveName(obj.text)
+                        if normObj and (normTarget == normObj or normTarget:find(normObj, 1, true) or normObj:find(normTarget, 1, true)) then
                             if oType == "item" or oType == "object" then
                                 return true
                             elseif oType == "monster" then
                                 return false
                             end
                         end
+                    end
+                    -- 2) Sayi eslesmesi yedegi
+                    if not countMatchedType and ns:IsSafeNumber(numFulfilled) and ns:IsSafeNumber(numRequired)
+                        and ns:IsSafeNumber(obj.numFulfilled) and ns:IsSafeNumber(obj.numRequired)
+                        and obj.numFulfilled == numFulfilled and obj.numRequired == numRequired then
+                        countMatchedType = oType
                     end
                     if oType == "item" or oType == "object" then
                         hasAnyItem = true
@@ -43,9 +85,14 @@ local function IsLootObjective(questID, objectiveText)
                     end
                 end
             end
+
             if hasAnyItem and not hasAnyMonster then
                 return true
             elseif hasAnyMonster and not hasAnyItem then
+                return false
+            elseif countMatchedType == "item" or countMatchedType == "object" then
+                return true
+            elseif countMatchedType == "monster" then
                 return false
             end
         end
@@ -55,7 +102,8 @@ local function IsLootObjective(questID, objectiveText)
     if ns:IsSafeString(objectiveText) then
         local lower = string.lower(objectiveText)
         if lower:find("slain", 1, true) or lower:find("killed", 1, true)
-            or lower:find("defeated", 1, true) or lower:find("destroy", 1, true) then
+            or lower:find("defeated", 1, true) or lower:find("destroy", 1, true)
+            or lower:find("oldur", 1, true) then
             return false
         end
         return true
@@ -106,6 +154,292 @@ local function HideAllNameplateBadges()
     end
 end
 
+-- QuestieDB + Aktif Gorev Gunlugu ile NPC -> Kes/Topla haritasini gunceller
+local function RebuildActiveMobQuestMap()
+    mobCacheDirty = false
+    wipe(activeMobQuestMap)
+    wipe(activeMobQuestMapByName)
+
+    local qdb = _G.QuestDB
+    if type(qdb) ~= "table" or type(qdb.Get) ~= "function" then
+        return
+    end
+    local ndb = _G.NpcDB
+    local idb = _G.ItemDB
+
+    local okNum, numEntries = ns:TrySafeC("C_QuestLog", "GetNumQuestLogEntries")
+    if not okNum or not ns:IsSafeNumber(numEntries) then
+        return
+    end
+
+    local function FindMatchingObjective(objectives, targetType, hintName)
+        if type(objectives) ~= "table" or #objectives == 0 then
+            return nil, false
+        end
+        local lowerHint = ns:IsSafeString(hintName) and string.lower(hintName) or nil
+        local matchingTypeCount = 0
+        local singleUnfinishedOfType = nil
+
+        -- 1) Once TUM hedeflerde (bitmis olanlar dahil!) tam isim eslesmesine bak.
+        --    Boylece bitmis bir hedefin mobu asla baska bir hedefin sayisini almaz!
+        for j = 1, #objectives do
+            local obj = objectives[j]
+            if type(obj) == "table" then
+                local oType = obj.type
+                local typeMatches = (targetType == "monster" and oType == "monster")
+                    or (targetType == "item" and (oType == "item" or oType == "object"))
+                if lowerHint and ns:IsSafeString(obj.text) then
+                    local lt = string.lower(obj.text)
+                    if lt:find(lowerHint, 1, true) then
+                        if obj.finished then
+                            return nil, false -- Bu hedef zaten TAMAMLANMIS!
+                        end
+                        return obj, true
+                    end
+                end
+                if typeMatches then
+                    matchingTypeCount = matchingTypeCount + 1
+                    if not obj.finished and not singleUnfinishedOfType then
+                        singleUnfinishedOfType = obj
+                    end
+                end
+            end
+        end
+
+        -- 2) Sadece bu tipte tek hedef varsa guvenle onu dondur (coklu hedeflerde yanlis sayi gostermemek icin)
+        if matchingTypeCount == 1 and singleUnfinishedOfType then
+            return singleUnfinishedOfType, true
+        end
+        return nil, false
+    end
+
+    local function RegisterMobEntry(npcID, qid, qTitle, isLoot, obj, npcNameHint)
+        if not ns:IsSafeNumber(npcID) then
+            return
+        end
+        local progText = nil
+        local objText = nil
+        if type(obj) == "table" then
+            if ns:IsSafeString(obj.text) then
+                objText = obj.text
+                local pTxt, pDone = ExtractProgressText(obj.text)
+                if pDone then
+                    return
+                end
+                progText = pTxt
+            end
+            if not progText and ns:IsSafeNumber(obj.numFulfilled) and ns:IsSafeNumber(obj.numRequired) and obj.numRequired > 0 then
+                if obj.numFulfilled >= obj.numRequired then
+                    return
+                end
+                progText = tostring(obj.numFulfilled) .. "/" .. tostring(obj.numRequired)
+            end
+        end
+
+        local isActiveTarget = (ns.activeQuestID ~= nil and qid == ns.activeQuestID)
+        local entry = {
+            questID = qid,
+            questTitle = qTitle,
+            objectiveText = objText,
+            progress = progText,
+            isLoot = isLoot,
+            isActiveTarget = isActiveTarget,
+        }
+
+        local existing = activeMobQuestMap[npcID]
+        if not existing
+            or (isActiveTarget and not existing.isActiveTarget)
+            or (existing.isActiveTarget == isActiveTarget and isLoot and not existing.isLoot) then
+            activeMobQuestMap[npcID] = entry
+        end
+
+        -- UnitGUID Midnight'ta secret donebilecegi icin NPC adina gore de indeksle
+        local nm = npcNameHint
+        if (not ns:IsSafeString(nm) or nm == "") and type(ndb) == "table" and type(ndb.Get) == "function" then
+            local okN, dbName = pcall(ndb.Get, npcID, "name")
+            if okN and ns:IsSafeString(dbName) and dbName ~= "" then
+                nm = dbName
+            end
+        end
+        if ns:IsSafeString(nm) and nm ~= "" then
+            local key = string.lower(nm)
+            local existingByName = activeMobQuestMapByName[key]
+            if not existingByName
+                or (isActiveTarget and not existingByName.isActiveTarget)
+                or (existingByName.isActiveTarget == isActiveTarget and isLoot and not existingByName.isLoot) then
+                activeMobQuestMapByName[key] = entry
+            end
+        end
+    end
+
+    for idx = 1, numEntries do
+        local okInfo, qInfo = ns:TrySafeC("C_QuestLog", "GetInfo", idx)
+        if okInfo and type(qInfo) == "table" and not qInfo.isHeader and not qInfo.isHidden and ns:IsSafeNumber(qInfo.questID) then
+            local qid = qInfo.questID
+            local okComp, isComp = ns:TrySafeC("C_QuestLog", "IsComplete", qid)
+            if not (okComp and ns:IsSafeBoolean(isComp) and isComp) then
+                local okObj, objectives = ns:TrySafeC("C_QuestLog", "GetQuestObjectives", qid)
+                local qTitle = ns:GetQuestTitle(qid, qInfo.title)
+                local okO, dbObjs = pcall(qdb.Get, qid, "objectives")
+                if okO and type(dbObjs) == "table" then
+                    -- 1) Oldurme hedefleri (objectives[1] = creatures)
+                    if type(dbObjs[1]) == "table" then
+                        for cIdx, cObj in ipairs(dbObjs[1]) do
+                            local npcID = type(cObj) == "table" and cObj[1] or nil
+                            if ns:IsSafeNumber(npcID) then
+                                local hintName = type(cObj) == "table" and cObj[2] or nil
+                                if not ns:IsSafeString(hintName) and type(ndb) == "table" and type(ndb.Get) == "function" then
+                                    local okN, nm = pcall(ndb.Get, npcID, "name")
+                                    if okN and ns:IsSafeString(nm) then hintName = nm end
+                                end
+                                local matchedObj, hasUnfinished = FindMatchingObjective(objectives, "monster", hintName)
+                                -- Yedek: coklu monster hedeflerinde birebir sira eslesmesi
+                                if not matchedObj and not hasUnfinished and type(objectives) == "table" then
+                                    local byIdx = objectives[cIdx]
+                                    if type(byIdx) == "table" and not byIdx.finished and byIdx.type == "monster" then
+                                        matchedObj, hasUnfinished = byIdx, true
+                                    end
+                                end
+                                if hasUnfinished or type(objectives) ~= "table" or #objectives == 0 then
+                                    RegisterMobEntry(npcID, qid, qTitle, false, matchedObj, hintName)
+                                end
+                            end
+                        end
+                    end
+
+                    -- 2) Toplama / Loot hedefleri (objectives[3] = items -> npcDrops)
+                    if type(dbObjs[3]) == "table" and type(idb) == "table" and type(idb.Get) == "function" then
+                        for _, iObj in ipairs(dbObjs[3]) do
+                            local itemID = type(iObj) == "table" and iObj[1] or nil
+                            if ns:IsSafeNumber(itemID) then
+                                -- Istemci dilindeki kesin esya adini once C_Item.GetItemNameByID ile al
+                                local hintName = nil
+                                local okCN, clientItemName = ns:TrySafeC("C_Item", "GetItemNameByID", itemID)
+                                if okCN and ns:IsSafeString(clientItemName) and clientItemName ~= "" then
+                                    hintName = clientItemName
+                                end
+                                if not hintName then
+                                    local okIN, iNm = pcall(idb.Get, itemID, "name")
+                                    if okIN and ns:IsSafeString(iNm) and iNm ~= "" then
+                                        hintName = iNm
+                                    elseif type(iObj) == "table" and ns:IsSafeString(iObj[2]) then
+                                        hintName = iObj[2]
+                                    end
+                                end
+                                local matchedObj, hasUnfinished = FindMatchingObjective(objectives, "item", hintName)
+                                if hasUnfinished or type(objectives) ~= "table" or #objectives == 0 then
+                                    local okND, npcDrops = pcall(idb.Get, itemID, "npcDrops")
+                                    if okND and type(npcDrops) == "table" then
+                                        for ni = 1, #npcDrops do
+                                            RegisterMobEntry(npcDrops[ni], qid, qTitle, true, matchedObj, nil)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function FormatObjectiveProgress(obj)
+    if type(obj) ~= "table" then return nil end
+    if ns:IsSafeNumber(obj.numFulfilled) and ns:IsSafeNumber(obj.numRequired) and obj.numRequired > 0 then
+        if obj.numFulfilled >= obj.numRequired then
+            return nil, true
+        end
+        return tostring(obj.numFulfilled) .. "/" .. tostring(obj.numRequired), false
+    end
+    if ns:IsSafeString(obj.text) then
+        return ExtractProgressText(obj.text)
+    end
+    return nil, false
+end
+
+-- Gorev gunlugunden belirli bir questID veya mob adi icin canli ilerleme (orn. 1/10) ve Kes/Topla tipini bulur
+local function FindProgressFromQuestLog(questID, objectiveText, unitName, preferLoot)
+    local normTarget = NormalizeObjectiveName(objectiveText)
+    local lowerUnit = ns:IsSafeString(unitName) and string.lower(unitName) or nil
+
+    local function ScanQuest(qid)
+        local okObj, objectives = ns:TrySafeC("C_QuestLog", "GetQuestObjectives", qid)
+        if not okObj or type(objectives) ~= "table" or #objectives == 0 then
+            return nil, nil
+        end
+        local firstUnfinished = nil
+        local firstTypeMatched = nil
+
+        for i = 1, #objectives do
+            local obj = objectives[i]
+            if type(obj) == "table" and not obj.finished then
+                local prog, done = FormatObjectiveProgress(obj)
+                if not done then
+                    local objIsLoot = (obj.type == "item" or obj.type == "object")
+                    if not firstUnfinished and prog then
+                        firstUnfinished = { prog = prog, isLoot = objIsLoot }
+                    end
+                    if not firstTypeMatched and prog and preferLoot ~= nil and objIsLoot == preferLoot then
+                        firstTypeMatched = { prog = prog, isLoot = objIsLoot }
+                    end
+
+                    local matched = false
+                    if normTarget and ns:IsSafeString(obj.text) then
+                        local normObj = NormalizeObjectiveName(obj.text)
+                        if normObj and (normTarget == normObj or normTarget:find(normObj, 1, true) or normObj:find(normTarget, 1, true)) then
+                            matched = true
+                        end
+                    end
+                    if not matched and lowerUnit and ns:IsSafeString(obj.text) then
+                        if string.lower(obj.text):find(lowerUnit, 1, true) then
+                            matched = true
+                        end
+                    end
+
+                    if matched and prog then
+                        return prog, objIsLoot
+                    end
+                end
+            end
+        end
+
+        if questID then
+            if firstTypeMatched then
+                return firstTypeMatched.prog, firstTypeMatched.isLoot
+            end
+            if firstUnfinished then
+                return firstUnfinished.prog, firstUnfinished.isLoot
+            end
+        end
+        return nil, nil
+    end
+
+    if ns:IsSafeNumber(questID) then
+        return ScanQuest(questID)
+    end
+
+    if lowerUnit then
+        local okNum, numEntries = ns:TrySafeC("C_QuestLog", "GetNumQuestLogEntries")
+        if okNum and ns:IsSafeNumber(numEntries) then
+            for idx = 1, numEntries do
+                local okInfo, qInfo = ns:TrySafeC("C_QuestLog", "GetInfo", idx)
+                if okInfo and type(qInfo) == "table" and not qInfo.isHeader and not qInfo.isHidden and ns:IsSafeNumber(qInfo.questID) then
+                    local prog, isLoot = ScanQuest(qInfo.questID)
+                    if prog then
+                        return prog, isLoot, qInfo.questID
+                    end
+                end
+            end
+        end
+    end
+
+    return nil, nil
+end
+
+-- Forward declaration: parti mob gorevleri (tooltip ve nameplate rozeti icin ortak kullanilir)
+local GetUnitPartyQuestInfos
+
 -- Unit'in aktif (tamamlanmamis) bir gorev hedefi olup olmadigini kontrol eder
 local function GetUnitQuestInfo(unit)
     if IsRestrictedInstance() or not ns:IsSafeString(unit) then
@@ -127,7 +461,20 @@ local function GetUnitQuestInfo(unit)
         return nil
     end
 
-    -- 1) Resmi C_TooltipInfo.GetUnit API'si (Retail / Midnight / Forever)
+    if mobCacheDirty then
+        RebuildActiveMobQuestMap()
+    end
+
+    local npcID = GetUnitNpcID(unit)
+    local okNm, uName = ns:SafeGlobal("UnitName", unit)
+    local safeUnitName = (okNm and ns:IsSafeString(uName) and uName ~= "") and uName or nil
+    local dbMatch = npcID and activeMobQuestMap[npcID] or nil
+    if not dbMatch and safeUnitName then
+        dbMatch = activeMobQuestMapByName[string.lower(safeUnitName)]
+    end
+
+    -- 1) ONCELIK: Resmi C_TooltipInfo.GetUnit API'si (her mob icin birebir canli hedef sayisini verir!)
+    local partyTooltipMatch = nil
     local okTip, tipData = ns:TrySafeC("C_TooltipInfo", "GetUnit", unit)
     if okTip and type(tipData) == "table" and type(tipData.lines) == "table" then
         local currentQuestID = nil
@@ -147,22 +494,81 @@ local function GetUnitQuestInfo(unit)
                 elseif (LINE_TYPE_QUEST_OBJECTIVE and ns:IsSafeNumber(lType) and lType == LINE_TYPE_QUEST_OBJECTIVE)
                     or (completedSafe == false and ns:IsSafeString(lText)) then
                     local isCompleted = (completedSafe == true)
-                    local progText, progDone = ExtractProgressText(lText)
-                    if not isCompleted and not progDone then
-                        local isActiveTarget = (ns.activeQuestID ~= nil and currentQuestID ~= nil and currentQuestID == ns.activeQuestID)
-                        local info = {
-                            questID = currentQuestID,
-                            questTitle = currentQuestTitle,
-                            objectiveText = ns:IsSafeString(lText) and lText or nil,
-                            progress = progText,
-                            isLoot = IsLootObjective(currentQuestID, lText),
-                            isActiveTarget = isActiveTarget,
-                        }
-                        if isActiveTarget then
-                            return info
+                    local onQuestOk = true
+                    if currentQuestID then
+                        local okOn, isOn = ns:TrySafeC("C_QuestLog", "IsOnQuest", currentQuestID)
+                        if okOn and ns:IsSafeBoolean(isOn) and not isOn then
+                            onQuestOk = false
                         end
-                        if not bestResult then
-                            bestResult = info
+                    end
+
+                    local progText, progDone = nil, false
+                    local fulfilledSafe = ns:IsSafeNumber(line.numFulfilled) and line.numFulfilled or nil
+                    local requiredSafe = ns:IsSafeNumber(line.numRequired) and line.numRequired or nil
+
+                    -- Yuzdelik hedef degilse dogrudan sunucunun verdigi numFulfilled/numRequired sayisini kullan
+                    local pct = ns:IsSafeString(lText) and lText:match("(%d+)%s*%%") or nil
+                    if pct then
+                        local pNum = tonumber(pct)
+                        if pNum and pNum >= 100 then
+                            progDone = true
+                        else
+                            progText = pct .. "%"
+                        end
+                    elseif fulfilledSafe and requiredSafe and requiredSafe > 0 then
+                        if fulfilledSafe >= requiredSafe then
+                            progDone = true
+                        else
+                            progText = tostring(fulfilledSafe) .. "/" .. tostring(requiredSafe)
+                        end
+                    else
+                        progText, progDone = ExtractProgressText(lText)
+                    end
+
+                    if not isCompleted and not progDone then
+                        if onQuestOk then
+                            local isActiveTarget = (ns.activeQuestID ~= nil and currentQuestID ~= nil and currentQuestID == ns.activeQuestID)
+                            local isLootVal = IsLootObjective(currentQuestID, lText, fulfilledSafe, requiredSafe)
+                            if not progText then
+                                local qLogProg, qLogLoot = FindProgressFromQuestLog(currentQuestID, lText, safeUnitName, isLootVal)
+                                if qLogProg then progText = qLogProg end
+                                if ns:IsSafeBoolean(qLogLoot) then isLootVal = qLogLoot end
+                            end
+                            -- Ayni gorev icin QuestieDB'de kesin Kes/Topla kaydi veya ilerleme varsa dogrula
+                            if dbMatch and (not currentQuestID or dbMatch.questID == currentQuestID) then
+                                if ns:IsSafeBoolean(dbMatch.isLoot) then
+                                    isLootVal = dbMatch.isLoot
+                                end
+                                if (not progText or progText == "") and ns:IsSafeString(dbMatch.progress) and dbMatch.progress ~= "" then
+                                    progText = dbMatch.progress
+                                end
+                            end
+                            local info = {
+                                questID = currentQuestID,
+                                questTitle = currentQuestTitle,
+                                objectiveText = ns:IsSafeString(lText) and lText or nil,
+                                progress = progText,
+                                isLoot = isLootVal,
+                                isPartyQuest = false,
+                                isActiveTarget = isActiveTarget,
+                            }
+                            if isActiveTarget then
+                                return info
+                            end
+                            if not bestResult then
+                                bestResult = info
+                            end
+                        elseif not partyTooltipMatch then
+                            -- Oyuncuda olmayan ama Blizzard tooltip'in gosterdigi parti uyesi gorevi!
+                            partyTooltipMatch = {
+                                questID = currentQuestID,
+                                questTitle = currentQuestTitle,
+                                objectiveText = ns:IsSafeString(lText) and lText or nil,
+                                progress = progText,
+                                isLoot = false,
+                                isPartyQuest = true,
+                                isActiveTarget = false,
+                            }
                         end
                     end
                 end
@@ -174,56 +580,104 @@ local function GetUnitQuestInfo(unit)
         end
     end
 
-    -- 2) Yedek: C_QuestLog.UnitIsRelatedToActiveQuest varsa kontrol et
+    -- 2) YEDEK: QuestieDB + Aktif Gorev Gunlugu (Blizzard tooltip satir vermediginde)
+    if dbMatch then
+        local prog = dbMatch.progress
+        if not prog or prog == "" then
+            local qLogProg = FindProgressFromQuestLog(dbMatch.questID, dbMatch.objectiveText, safeUnitName, dbMatch.isLoot)
+            if qLogProg then prog = qLogProg end
+        end
+        return {
+            questID = dbMatch.questID,
+            questTitle = dbMatch.questTitle,
+            objectiveText = dbMatch.objectiveText,
+            progress = prog,
+            isLoot = dbMatch.isLoot,
+            isPartyQuest = false,
+            isActiveTarget = (ns.activeQuestID ~= nil and dbMatch.questID == ns.activeQuestID),
+        }
+    end
+
+    -- 3) Son Yedek (Kendi gorevi): C_QuestLog.UnitIsRelatedToActiveQuest
     local okRel, isRelated = ns:TrySafeC("C_QuestLog", "UnitIsRelatedToActiveQuest", unit)
     if okRel and ns:IsSafeBoolean(isRelated) and isRelated == true then
+        local qLogProg, qLogLoot, qLogQid = FindProgressFromQuestLog(nil, nil, safeUnitName)
         return {
-            questID = nil,
+            questID = qLogQid,
             questTitle = nil,
             objectiveText = nil,
-            progress = nil,
-            isActiveTarget = false,
+            progress = qLogProg,
+            isLoot = (qLogLoot == true),
+            isPartyQuest = false,
+            isActiveTarget = (ns.activeQuestID ~= nil and qLogQid ~= nil and qLogQid == ns.activeQuestID),
         }
+    end
+
+    -- 4) PARTI GOREVI: Sende bu slotta gorev yoksa bile gruptaki birinin gorevi varsa farkli ikon + adeti goster!
+    if type(GetUnitPartyQuestInfos) == "function" then
+        local partyList = GetUnitPartyQuestInfos(unit)
+        if type(partyList) == "table" and #partyList > 0 then
+            local pItem = partyList[1]
+            local pProg = nil
+            if type(pItem.members) == "table" and #pItem.members > 0 then
+                pProg = pItem.members[1].text
+            end
+            return {
+                questID = pItem.questID,
+                questTitle = pItem.questTitle,
+                objectiveText = nil,
+                progress = pProg,
+                isLoot = pItem.isLoot,
+                isPartyQuest = true,
+                isActiveTarget = false,
+            }
+        end
+    end
+    if partyTooltipMatch then
+        return partyTooltipMatch
     end
 
     return nil
 end
 
 -- Nameplate kenari icin hafif, tiklanamaz gorev hedefi rozeti
--- Taint onlemek icin Blizzard plate icine degil, UIParent uzerine olusturulur.
+-- Tum UI'larda (Blizzard, EllesmereUI, Plater, ElvUI) calismasi icin dogrudan Blizzard nameplate'ine baglanir
 local function GetOrCreateBadge(plate)
     local badge = nameplateBadges[plate]
     if badge then
         return badge
     end
 
-    badge = CreateFrame("Frame", nil, UIParent)
-    badge:SetSize(36, 30)
-    badge:SetPoint("RIGHT", plate, "LEFT", -3, 0)
-    badge:SetFrameStrata("LOW")
+    badge = CreateFrame("Frame", nil, plate)
+    badge:SetSize(64, 22)
+    badge:SetPoint("RIGHT", plate, "LEFT", -4, 0)
+    badge:SetFrameStrata("MEDIUM")
+    pcall(function()
+        badge:SetFrameLevel((plate:GetFrameLevel() or 0) + 40)
+    end)
     badge:EnableMouse(false)
 
-    -- Arka parlama halkasi (zarif ve kucuk)
+    -- Arka parlama halkasi (ikonun arkasinda)
     local glow = badge:CreateTexture(nil, "BACKGROUND")
-    glow:SetSize(20, 20)
-    glow:SetPoint("TOP", badge, "TOP", 0, 1)
+    glow:SetSize(22, 22)
+    glow:SetPoint("RIGHT", badge, "RIGHT", 0, 0)
     glow:SetTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
     glow:SetBlendMode("ADD")
-    glow:SetVertexColor(1.0, 0.85, 0.15, 0.75)
+    glow:SetVertexColor(1.0, 0.85, 0.15, 0.82)
     badge.glow = glow
 
     -- Zarif gorev hedef ikonu (el = toplama/item, kilic = oldurme)
     local icon = badge:CreateTexture(nil, "ARTWORK")
-    icon:SetSize(15, 15)
-    icon:SetPoint("TOP", badge, "TOP", 0, -1)
+    icon:SetSize(16, 16)
+    icon:SetPoint("CENTER", glow, "CENTER", 0, 0)
     icon:SetTexture(ICON_KILL)
     badge.icon = icon
 
-    -- Altinda acikca gorunen kalan sayi / ilerleme (orn. 3/8)
+    -- Ikonun hemen solunda net okunan ilerleme sayaci (orn. 1/10)
     local countText = badge:CreateFontString(nil, "OVERLAY", nil, 7)
-    countText:SetFont("Fonts\\FRIZQT__.TTF", 10, "OUTLINE")
-    countText:SetPoint("TOP", icon, "BOTTOM", 0, -2)
-    countText:SetJustifyH("CENTER")
+    countText:SetFont("Fonts\\ARIALN.TTF", 12, "OUTLINE")
+    countText:SetPoint("RIGHT", icon, "LEFT", -3, 0)
+    countText:SetJustifyH("RIGHT")
     badge.countText = countText
 
     badge:Hide()
@@ -232,7 +686,7 @@ local function GetOrCreateBadge(plate)
 end
 
 function QuestMobs:UpdateUnit(unit)
-    if (ns.db and ns.db.enableQuestModule == false) or IsRestrictedInstance() then
+    if (ns.db and ns.db.showQuestMobBadges == false) or IsRestrictedInstance() then
         HideAllNameplateBadges()
         return
     end
@@ -240,7 +694,10 @@ function QuestMobs:UpdateUnit(unit)
         return
     end
 
-    local okPlate, plate = ns:TrySafeC("C_NamePlate", "GetNamePlateForUnit", unit)
+    local okPlate, plate = ns:TrySafeC("C_NamePlate", "GetNamePlateForUnit", unit, false)
+    if not okPlate or not plate then
+        okPlate, plate = ns:TrySafeC("C_NamePlate", "GetNamePlateForUnit", unit)
+    end
     if not okPlate or not plate then
         return
     end
@@ -259,31 +716,44 @@ function QuestMobs:UpdateUnit(unit)
     if info then
         local badge = GetOrCreateBadge(plate)
         pcall(function()
+            if badge:GetParent() ~= plate then
+                badge:SetParent(plate)
+            end
             badge:ClearAllPoints()
-            badge:SetPoint("RIGHT", plate, "LEFT", -3, 0)
+            badge:SetPoint("RIGHT", plate, "LEFT", -6, 0)
+            badge:SetFrameStrata("MEDIUM")
+            badge:SetFrameLevel((plate:GetFrameLevel() or 0) + 40)
         end)
-        badge.icon:SetTexture(info.isLoot and ICON_LOOT or ICON_KILL)
-
-        if info.isActiveTarget then
-            -- Secili aktif gorevin mobuysa parlak yesil vurgu
-            badge.glow:SetVertexColor(0.20, 1.0, 0.40, 0.90)
-            badge.countText:SetTextColor(0.30, 1.0, 0.45)
-        elseif info.isLoot then
-            -- Esya dusen / toplama gorevinde turkuaz-altin vurgu
-            badge.glow:SetVertexColor(0.35, 0.85, 1.0, 0.78)
-            badge.countText:SetTextColor(0.65, 0.95, 1.0)
+        if info.isPartyQuest then
+            -- Gruptaki baska birinin gorevi: mavi parti ikonu + mavi vurgu
+            badge.icon:SetTexture(ICON_PARTY)
+            badge.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+            badge.glow:SetVertexColor(0.35, 0.78, 1.0, 0.92)
+            badge.countText:SetTextColor(0.55, 0.90, 1.0)
         else
-            -- Oldurme gorevinde altin sari vurgu
-            badge.glow:SetVertexColor(1.0, 0.75, 0.15, 0.78)
-            badge.countText:SetTextColor(1.0, 0.88, 0.25)
+            badge.icon:SetTexture(info.isLoot and ICON_LOOT or ICON_KILL)
+            badge.icon:SetTexCoord(0, 1, 0, 1)
+            if info.isActiveTarget then
+                -- Secili aktif gorevin mobuysa parlak yesil vurgu
+                badge.glow:SetVertexColor(0.20, 1.0, 0.40, 0.90)
+                badge.countText:SetTextColor(0.30, 1.0, 0.45)
+            elseif info.isLoot then
+                -- Esya dusen / toplama gorevinde turkuaz-altin vurgu
+                badge.glow:SetVertexColor(0.35, 0.85, 1.0, 0.78)
+                badge.countText:SetTextColor(0.65, 0.95, 1.0)
+            else
+                -- Oldurme gorevinde altin sari vurgu
+                badge.glow:SetVertexColor(1.0, 0.75, 0.15, 0.78)
+                badge.countText:SetTextColor(1.0, 0.88, 0.25)
+            end
         end
 
-        if info.progress then
+        if info.progress and info.progress ~= "" then
             badge.countText:SetText(info.progress)
             badge.countText:Show()
         else
-            badge.countText:SetText(info.isLoot and "LOOT" or "KES")
-            badge.countText:Show()
+            badge.countText:SetText("")
+            badge.countText:Hide()
         end
 
         badge:Show()
@@ -304,23 +774,141 @@ function QuestMobs:RemoveUnit(unit)
 end
 
 function QuestMobs:RefreshAllNameplates()
-    if (ns.db and ns.db.enableQuestModule == false) or IsRestrictedInstance() then
+    if (ns.db and ns.db.showQuestMobBadges == false) or IsRestrictedInstance() then
         HideAllNameplateBadges()
         return
     end
-    local okAll, plates = ns:TrySafeC("C_NamePlate", "GetNamePlates")
+    mobCacheDirty = true
+    RebuildActiveMobQuestMap()
+    local seen = {}
+    local okAll, plates = ns:TrySafeC("C_NamePlate", "GetNamePlates", false)
+    if not okAll or type(plates) ~= "table" then
+        okAll, plates = ns:TrySafeC("C_NamePlate", "GetNamePlates")
+    end
     if okAll and type(plates) == "table" then
         for i = 1, #plates do
             local p = plates[i]
             if type(p) == "table" and ns:IsSafeString(p.namePlateUnitToken) then
+                seen[p.namePlateUnitToken] = true
                 self:UpdateUnit(p.namePlateUnitToken)
             end
         end
-    else
-        for unit in pairs(activeUnits) do
+    end
+    for unit in pairs(activeUnits) do
+        if not seen[unit] then
             self:UpdateUnit(unit)
         end
     end
+end
+
+-- Parti uyelerinin aktif gorevlerinden NPC -> Parti Gorevleri haritasini kurar
+local function RebuildPartyMobQuestMap()
+    partyMobCacheDirty = false
+    wipe(partyMobQuestMap)
+    wipe(partyMobQuestMapByName)
+
+    if not (ns.PartySync and type(ns.PartySync.GetActivePartyQuests) == "function") then
+        return
+    end
+    local partyQuests = ns.PartySync:GetActivePartyQuests()
+    if type(partyQuests) ~= "table" then
+        return
+    end
+
+    local qdb = _G.QuestDB
+    if type(qdb) ~= "table" or type(qdb.Get) ~= "function" then
+        return
+    end
+    local ndb = _G.NpcDB
+    local idb = _G.ItemDB
+
+    local function AddPartyMobEntry(npcID, qid, qTitle, isLoot, members, npcNameHint)
+        if not ns:IsSafeNumber(npcID) then
+            return
+        end
+        local function AppendToBucket(tbl, key)
+            local list = tbl[key]
+            if not list then
+                list = {}
+                tbl[key] = list
+            end
+            for i = 1, #list do
+                if list[i].questID == qid then
+                    if isLoot then list[i].isLoot = true end
+                    return
+                end
+            end
+            table.insert(list, {
+                questID = qid,
+                questTitle = qTitle,
+                isLoot = isLoot,
+                members = members,
+            })
+        end
+
+        AppendToBucket(partyMobQuestMap, npcID)
+
+        local nm = npcNameHint
+        if (not ns:IsSafeString(nm) or nm == "") and type(ndb) == "table" and type(ndb.Get) == "function" then
+            local okN, dbName = pcall(ndb.Get, npcID, "name")
+            if okN and ns:IsSafeString(dbName) and dbName ~= "" then
+                nm = dbName
+            end
+        end
+        if ns:IsSafeString(nm) and nm ~= "" then
+            AppendToBucket(partyMobQuestMapByName, string.lower(nm))
+        end
+    end
+
+    for qid, members in pairs(partyQuests) do
+        local okN, rawTitle = pcall(qdb.Get, qid, "name")
+        local qTitle = ns:GetQuestTitle(qid, (okN and ns:IsSafeString(rawTitle)) and rawTitle or ("Gorev #" .. tostring(qid)))
+        local okO, dbObjs = pcall(qdb.Get, qid, "objectives")
+        if okO and type(dbObjs) == "table" then
+            if type(dbObjs[1]) == "table" then
+                for _, cObj in ipairs(dbObjs[1]) do
+                    local npcID = type(cObj) == "table" and cObj[1] or nil
+                    if ns:IsSafeNumber(npcID) then
+                        local hintName = type(cObj) == "table" and cObj[2] or nil
+                        AddPartyMobEntry(npcID, qid, qTitle, false, members, hintName)
+                    end
+                end
+            end
+            if type(dbObjs[3]) == "table" and type(idb) == "table" and type(idb.Get) == "function" then
+                for _, iObj in ipairs(dbObjs[3]) do
+                    local itemID = type(iObj) == "table" and iObj[1] or nil
+                    if ns:IsSafeNumber(itemID) then
+                        local okND, npcDrops = pcall(idb.Get, itemID, "npcDrops")
+                        if okND and type(npcDrops) == "table" then
+                            for ni = 1, #npcDrops do
+                                AddPartyMobEntry(npcDrops[ni], qid, qTitle, true, members, nil)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- Bir mob icin parti uyelerinin gorevlerini dondurur (oyuncunun kendisinde o gorev olmasa bile)
+GetUnitPartyQuestInfos = function(unit)
+    if IsRestrictedInstance() or not ns:IsSafeString(unit) then
+        return {}
+    end
+    if partyMobCacheDirty then
+        RebuildPartyMobQuestMap()
+    end
+
+    local npcID = GetUnitNpcID(unit)
+    local found = npcID and partyMobQuestMap[npcID] or nil
+    if not found then
+        local okNm, uName = ns:SafeGlobal("UnitName", unit)
+        if okNm and ns:IsSafeString(uName) and uName ~= "" then
+            found = partyMobQuestMapByName[string.lower(uName)]
+        end
+    end
+    return found or {}
 end
 
 -- Bir mob icin tum tamamlanmamis gorev eslesmelerini dondurur (coklu gorev destegi)
@@ -339,7 +927,20 @@ local function GetUnitAllQuestInfos(unit)
 
     local results = {}
     local seenKeys = {}
+    local seenQuestIDs = {}
 
+    if mobCacheDirty then
+        RebuildActiveMobQuestMap()
+    end
+    local npcID = GetUnitNpcID(unit)
+    local okNm, uName = ns:SafeGlobal("UnitName", unit)
+    local safeUnitName = (okNm and ns:IsSafeString(uName) and uName ~= "") and uName or nil
+    local dbMatch = npcID and activeMobQuestMap[npcID] or nil
+    if not dbMatch and safeUnitName then
+        dbMatch = activeMobQuestMapByName[string.lower(safeUnitName)]
+    end
+
+    -- 1) ONCELIK: Blizzard C_TooltipInfo.GetUnit (her mob icin birebir canli hedef sayisi)
     local okTip, tipData = ns:TrySafeC("C_TooltipInfo", "GetUnit", unit)
     if okTip and type(tipData) == "table" and type(tipData.lines) == "table" then
         local currentQuestID = nil
@@ -358,17 +959,51 @@ local function GetUnitAllQuestInfos(unit)
                 elseif (LINE_TYPE_QUEST_OBJECTIVE and ns:IsSafeNumber(lType) and lType == LINE_TYPE_QUEST_OBJECTIVE)
                     or (completedSafe == false and ns:IsSafeString(lText)) then
                     local isCompleted = (completedSafe == true)
-                    local progText, progDone = ExtractProgressText(lText)
-                    if not isCompleted and not progDone then
+                    local onQuestOk = true
+                    if currentQuestID then
+                        local okOn, isOn = ns:TrySafeC("C_QuestLog", "IsOnQuest", currentQuestID)
+                        if okOn and ns:IsSafeBoolean(isOn) and not isOn then
+                            onQuestOk = false
+                        end
+                    end
+
+                    local progText, progDone = nil, false
+                    local fulfilledSafe = ns:IsSafeNumber(line.numFulfilled) and line.numFulfilled or nil
+                    local requiredSafe = ns:IsSafeNumber(line.numRequired) and line.numRequired or nil
+                    local pct = ns:IsSafeString(lText) and lText:match("(%d+)%s*%%") or nil
+                    if pct then
+                        local pNum = tonumber(pct)
+                        if pNum and pNum >= 100 then
+                            progDone = true
+                        else
+                            progText = pct .. "%"
+                        end
+                    elseif fulfilledSafe and requiredSafe and requiredSafe > 0 then
+                        if fulfilledSafe >= requiredSafe then
+                            progDone = true
+                        else
+                            progText = tostring(fulfilledSafe) .. "/" .. tostring(requiredSafe)
+                        end
+                    else
+                        progText, progDone = ExtractProgressText(lText)
+                    end
+
+                    if onQuestOk and not isCompleted and not progDone then
                         local qName = ns:IsSafeNumber(currentQuestID) and ns:GetQuestTitle(currentQuestID, currentQuestTitle) or currentQuestTitle
                         if ns:IsSafeString(qName) and qName ~= "" then
-                            local dedupeKey = tostring(currentQuestID or qName) .. "|" .. tostring(progText or "")
-                            if not seenKeys[dedupeKey] then
+                            local dedupeKey = tostring(currentQuestID or qName)
+                            if not seenKeys[dedupeKey] and not (currentQuestID and seenQuestIDs[currentQuestID]) then
                                 seenKeys[dedupeKey] = true
+                                if currentQuestID then seenQuestIDs[currentQuestID] = true end
+                                local isLootVal = IsLootObjective(currentQuestID, lText, fulfilledSafe, requiredSafe)
+                                if dbMatch and currentQuestID and dbMatch.questID == currentQuestID and ns:IsSafeBoolean(dbMatch.isLoot) then
+                                    isLootVal = dbMatch.isLoot
+                                end
                                 table.insert(results, {
                                     questID = currentQuestID,
                                     questTitle = qName,
                                     progress = progText,
+                                    isLoot = isLootVal,
                                     isActiveTarget = (ns.activeQuestID ~= nil and currentQuestID ~= nil and currentQuestID == ns.activeQuestID),
                                 })
                             end
@@ -377,6 +1012,17 @@ local function GetUnitAllQuestInfos(unit)
                 end
             end
         end
+    end
+
+    -- 2) YEDEK: QuestieDB + Aktif Gorev Gunlugu (Blizzard tooltip satir vermediginde)
+    if #results == 0 and dbMatch and ns:IsSafeString(dbMatch.questTitle) and dbMatch.questTitle ~= "" then
+        table.insert(results, {
+            questID = dbMatch.questID,
+            questTitle = dbMatch.questTitle,
+            progress = dbMatch.progress,
+            isLoot = dbMatch.isLoot,
+            isActiveTarget = (ns.activeQuestID ~= nil and dbMatch.questID ~= nil and dbMatch.questID == ns.activeQuestID),
+        })
     end
 
     return results
@@ -428,11 +1074,13 @@ local function InstallTooltipHook()
         return
     end
 
-    -- 1) Unit (Mob) tooltip'i: birden fazla goreve lazimsa hepsini alt alta goster
+    -- 1) Unit (Mob) tooltip'i: kendi gorevleri + parti uyelerinin gorevleri (Gorev modulu kapali olsa da calisir)
     if Enum.TooltipDataType.Unit then
         pcall(_G.TooltipDataProcessor.AddTooltipPostCall, Enum.TooltipDataType.Unit, function(tooltip)
             local db = ns.db or ns.DEFAULTS
-            if not db.showMobTooltip then
+            local wantOwn = (db.showMobTooltip ~= false)
+            local wantParty = (db.showPartyMobTooltip ~= false)
+            if not wantOwn and not wantParty then
                 return
             end
             if tooltip ~= GameTooltip or not tooltip.GetUnit then
@@ -442,29 +1090,56 @@ local function InstallTooltipHook()
             if not okU or not ns:IsSafeString(unit) then
                 return
             end
+
             local infos = GetUnitAllQuestInfos(unit)
-            if #infos == 0 then
-                return
-            end
+            local shownQuestIDs = {}
 
             for i = 1, #infos do
                 local info = infos[i]
-                local progPart = (ns:IsSafeString(info.progress) and info.progress ~= "") and (" " .. info.progress) or ""
-                local lineText = "Gorev: " .. info.questTitle .. progPart
-                if info.isActiveTarget then
-                    tooltip:AddLine("|cff33ff66" .. lineText .. "|r", 0.3, 1.0, 0.45)
-                else
-                    tooltip:AddLine("|cffffd100" .. lineText .. "|r", 1.0, 0.85, 0.25)
+                if ns:IsSafeNumber(info.questID) then
+                    shownQuestIDs[info.questID] = true
                 end
 
-                if ns.PartySync and ns:IsSafeNumber(info.questID) then
-                    local pp = ns.PartySync:GetPartyProgress(info.questID)
-                    if pp then
+                if wantOwn then
+                    local tag = info.isLoot and "[Topla] " or "[Kes] "
+                    local progPart = (ns:IsSafeString(info.progress) and info.progress ~= "") and (" " .. info.progress) or ""
+                    local lineText = "Gorev: " .. tag .. info.questTitle .. progPart
+                    if info.isActiveTarget then
+                        tooltip:AddLine("|cff33ff66" .. lineText .. "|r", 0.3, 1.0, 0.45)
+                    else
+                        tooltip:AddLine("|cffffd100" .. lineText .. "|r", 1.0, 0.85, 0.25)
+                    end
+                end
+
+                if wantParty and ns.PartySync and ns:IsSafeNumber(info.questID) then
+                    local pp = (type(ns.PartySync.GetPartyMembersOnQuest) == "function")
+                        and ns.PartySync:GetPartyMembersOnQuest(info.questID)
+                        or ns.PartySync:GetPartyProgress(info.questID)
+                    if pp and #pp > 0 then
                         local parts = {}
                         for p = 1, #pp do
-                            table.insert(parts, pp[p].name .. ": " .. pp[p].text)
+                            table.insert(parts, pp[p].name .. " (" .. pp[p].text .. ")")
                         end
-                        tooltip:AddLine("  Parti: " .. table.concat(parts, ", "), 0.55, 0.82, 1.0)
+                        local prefix = wantOwn and "  Parti: " or ("Parti Gorevi (" .. info.questTitle .. "): ")
+                        tooltip:AddLine(prefix .. table.concat(parts, ", "), 0.45, 0.85, 1.0)
+                    end
+                end
+            end
+
+            -- Sadece parti uyelerinde olan (senden bagimsiz) gorevleri de bu slotta goster
+            if wantParty then
+                local partyOnly = GetUnitPartyQuestInfos(unit)
+                for i = 1, #partyOnly do
+                    local pInfo = partyOnly[i]
+                    if not (pInfo.questID and shownQuestIDs[pInfo.questID]) then
+                        local parts = {}
+                        for m = 1, #pInfo.members do
+                            table.insert(parts, pInfo.members[m].name .. " (" .. pInfo.members[m].text .. ")")
+                        end
+                        if #parts > 0 then
+                            local tag = pInfo.isLoot and "[Topla] " or "[Kes] "
+                            tooltip:AddLine("Parti Gorevi: " .. tag .. pInfo.questTitle .. " - " .. table.concat(parts, ", "), 0.45, 0.85, 1.0)
+                        end
                     end
                 end
             end
@@ -1031,20 +1706,34 @@ local plateEventFrame = CreateFrame("Frame", "QuestGoToZMobEventFrame")
 plateEventFrame:RegisterEvent("NAME_PLATE_UNIT_ADDED")
 plateEventFrame:RegisterEvent("NAME_PLATE_UNIT_REMOVED")
 plateEventFrame:RegisterEvent("UNIT_QUEST_LOG_CHANGED")
+plateEventFrame:RegisterEvent("QUEST_WATCH_UPDATE")
 plateEventFrame:RegisterEvent("BAG_UPDATE_DELAYED")
 plateEventFrame:RegisterEvent("UNIT_THREAT_SITUATION_UPDATE")
 plateEventFrame:RegisterEvent("UNIT_THREAT_LIST_UPDATE")
+local delayedBadgeRefresh = false
+local function ScheduleNameplateBadgeRefresh()
+    QuestMobs:RefreshAllNameplates()
+    if not delayedBadgeRefresh then
+        delayedBadgeRefresh = true
+        ns:TrySafeC("C_Timer", "After", 0.18, function()
+            delayedBadgeRefresh = false
+            QuestMobs:RefreshAllNameplates()
+        end)
+    end
+end
+
 plateEventFrame:SetScript("OnEvent", function(_, event, unit)
     if event == "NAME_PLATE_UNIT_ADDED" then
         QuestMobs:UpdateUnit(unit)
         QuestMobs:RefreshThreatColors()
     elseif event == "NAME_PLATE_UNIT_REMOVED" then
         QuestMobs:RemoveUnit(unit)
-    elseif event == "UNIT_QUEST_LOG_CHANGED" and unit == "player" then
-        QuestMobs:RefreshAllNameplates()
+    elseif (event == "UNIT_QUEST_LOG_CHANGED" and unit == "player") or event == "QUEST_WATCH_UPDATE" then
+        ScheduleNameplateBadgeRefresh()
         QuestMobs:RefreshBagHighlights()
     elseif event == "BAG_UPDATE_DELAYED" then
         QuestMobs:RefreshBagHighlights()
+        ScheduleNameplateBadgeRefresh()
     elseif event == "UNIT_THREAT_SITUATION_UPDATE" or event == "UNIT_THREAT_LIST_UPDATE" then
         QuestMobs:RefreshThreatColors()
     end
@@ -1080,4 +1769,9 @@ ns:RegisterCallback("CONFIG_CHANGED", function()
     QuestMobs:RefreshAllNameplates()
     QuestMobs:RefreshBagHighlights()
     QuestMobs:RefreshThreatColors()
+end)
+
+ns:RegisterCallback("PARTY_PROGRESS_UPDATED", function()
+    partyMobCacheDirty = true
+    ScheduleNameplateBadgeRefresh()
 end)

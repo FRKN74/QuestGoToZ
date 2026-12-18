@@ -260,6 +260,7 @@ local function ParseIncoming(sender, message)
     local repQ, repSt = message:match("^R:(%d+):([%w/%-]+)$")
     if repQ and repSt then
         StoreMemberQuestToken(tonumber(repQ), shortSender, repSt, now)
+        ns:FireCallback("PARTY_PROGRESS_UPDATED")
         return
     end
 
@@ -267,16 +268,22 @@ local function ParseIncoming(sender, message)
     local doneQ = message:match("^D:(%d+)$")
     if doneQ then
         StoreMemberQuestToken(tonumber(doneQ), shortSender, "DONE", now)
+        ns:FireCallback("PARTY_PROGRESS_UPDATED")
         return
     end
 
     -- 4) Toplu ilerleme yayini: "123:3/8;456:OK"
+    local changed = false
     for token in message:gmatch("[^;]+") do
         local qStr, st = token:match("^(%d+):([%w/%-]+)$")
         local qid = qStr and tonumber(qStr)
         if qid and st then
             StoreMemberQuestToken(qid, shortSender, st, now)
+            changed = true
         end
+    end
+    if changed then
+        ns:FireCallback("PARTY_PROGRESS_UPDATED")
     end
 end
 
@@ -412,6 +419,113 @@ function PartySync:GetDetailedPartyStatus(questID)
     return rows
 end
 
+-- Gruptaki tum uyelerin aktif (devam eden) gorevlerini dondurur:
+-- [questID] = { { name = "Oyuncu", text = "3/8" }, ... }
+function PartySync:GetActivePartyQuests()
+    local db = ns.db or ns.DEFAULTS
+    if not (db and db.partySync) then
+        return nil
+    end
+    if not GetGroupChannel() then
+        return nil
+    end
+
+    local now = GetNow()
+    local active = {}
+    local hasAny = false
+
+    for qid, bucket in pairs(partyProgress) do
+        if type(bucket) == "table" then
+            local members = {}
+            for name, rec in pairs(bucket) do
+                if type(rec) == "table" and (now - (rec.ts or 0)) <= 240 then
+                    if rec.state == "progress" then
+                        table.insert(members, { name = name, text = rec.text or "?" })
+                    end
+                else
+                    bucket[name] = nil
+                end
+            end
+            if #members > 0 then
+                table.sort(members, function(a, b) return a.name < b.name end)
+                active[qid] = members
+                hasAny = true
+            end
+        end
+    end
+
+    return hasAny and active or nil
+end
+
+-- Belirli bir questID icin grupta bu goreve sahip uyeleri dondurur
+-- (Hem QuestGoToZ PartySync verisini hem de addon olmayanlar icin Blizzard IsUnitOnQuest'i birlestirir)
+function PartySync:GetPartyMembersOnQuest(questID)
+    if not ns:IsSafeNumber(questID) or questID <= 0 then
+        return nil
+    end
+    if not GetGroupChannel() then
+        return nil
+    end
+
+    local units = {}
+    local okRaid, inRaid = ns:SafeGlobal("IsInRaid")
+    if okRaid and ns:IsSafeBoolean(inRaid) and inRaid then
+        local okNum, num = ns:SafeGlobal("GetNumGroupMembers")
+        local cnt = (okNum and ns:IsSafeNumber(num)) and math.min(num, 40) or 0
+        for i = 1, cnt do
+            local u = "raid" .. i
+            local okSelf, isSelf = ns:SafeGlobal("UnitIsUnit", u, "player")
+            if not (okSelf and ns:IsSafeBoolean(isSelf) and isSelf) then
+                table.insert(units, u)
+            end
+        end
+    else
+        for i = 1, 4 do
+            local u = "party" .. i
+            local okEx, ex = ns:SafeGlobal("UnitExists", u)
+            if okEx and ns:IsSafeBoolean(ex) and ex then
+                table.insert(units, u)
+            end
+        end
+    end
+    if #units == 0 then
+        return nil
+    end
+
+    local now = GetNow()
+    local bucket = partyProgress[questID]
+    local result = {}
+    local seen = {}
+
+    for i = 1, #units do
+        local u = units[i]
+        local okN, rawName = ns:SafeGlobal("UnitName", u)
+        local shortName = (okN and ns:IsSafeString(rawName)) and StripRealm(rawName) or nil
+        if shortName and not seen[shortName] then
+            seen[shortName] = true
+            local rec = (type(bucket) == "table") and bucket[shortName] or nil
+            if rec and (now - (rec.ts or 0)) <= 240 then
+                if rec.state == "progress" then
+                    table.insert(result, { name = shortName, text = rec.text or "?" })
+                elseif rec.state == "turnin" then
+                    table.insert(result, { name = shortName, text = "Tamam" })
+                end
+            else
+                local blizzOn = CheckBlizzardUnitOnQuest(u, questID)
+                if blizzOn == true then
+                    table.insert(result, { name = shortName, text = "Gorevi var" })
+                end
+            end
+        end
+    end
+
+    if #result == 0 then
+        return nil
+    end
+    table.sort(result, function(a, b) return a.name < b.name end)
+    return result
+end
+
 local syncEventFrame = CreateFrame("Frame", "QuestGoToZPartySyncEventFrame")
 syncEventFrame:RegisterEvent("CHAT_MSG_ADDON")
 syncEventFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
@@ -424,7 +538,9 @@ syncEventFrame:SetScript("OnEvent", function(_, event, prefix, msg, _, sender)
         if not GetGroupChannel() then
             wipe(partyProgress)
             wipe(knownSyncUsers)
+            ns:FireCallback("PARTY_PROGRESS_UPDATED")
         else
+            ns:FireCallback("PARTY_PROGRESS_UPDATED")
             ns:TrySafeC("C_Timer", "After", 1.0, function()
                 PartySync:BroadcastNow(true)
             end)
