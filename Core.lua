@@ -42,6 +42,7 @@ ns.DEFAULTS = {
     tankThreatColors = true,     -- Tank aggro nameplate renkleri (bende=yesil, degil=kirmizi)
     showThreatMeter = true,      -- Bagimsiz Threat & Damage Meter penceresi
     showGearAdvisorBtn = true,   -- OneForAll yaninda AH Ekipman Yukseltme butonu
+    enableAHScan = false,        -- AH tarama ozelligi (varsayilan kapali, /frkn ayarindan acilir)
     showGearQuestBtn = true,     -- GearQuest (Zindan/AH Stat Puanli Av) minimap butonu
     gearQuestRole = "auto",      -- "auto", "tank", "dps", "heal"
     gearQuestTooltip = true,     -- Esya tooltip'inde stat yukseltme puani (+%) goster
@@ -50,7 +51,6 @@ ns.DEFAULTS = {
     showTrainerFilter = true,    -- Meslek egitmeni (Trainer) penceresinde kategori/arama filtresi
     showSessionTracker = true,   -- Farm / Grind oturum sayaci (Sure, Mob, XP, Altin, Loot)
     showOfflineBank = true,      -- Cantada cevrimdisi Banka gosterici (Blizzard stili)
-    showChatTrLink = true,       -- Sohbet mesajlarinda [TR] ceviri linki (Alt+R ile)
     showTargetAlert = true,      -- Bana nisan alan dusmanlari gosteren kompakt uyari paneli
     targetAlertEnemiesOnly = true, -- Sadece dusman/saldirilabilir birimleri goster
     showLevelingAdvisor = true,  -- Alliance 1-60 yuksek XP & zincir gorev danismani (NPC + /frkn rota)

@@ -1228,7 +1228,18 @@ local function BeginReadingReplicateData()
     end
 end
 
+local function IsAHScanEnabled()
+    return ns.db and ns.db.enableAHScan == true
+end
+
 function GearAdvisor:StartAHScan()
+    if not IsAHScanEnabled() then
+        ns:Print("AH tarama ozelligi kapali. Acmak icin /frkn -> Canta & Konfor -> 'AH Tarama Ozelligi' kutucugunu isaretleyin.")
+        if mainFrame and mainFrame.scanStatusText then
+            mainFrame.scanStatusText:SetText("AH tarama kapali")
+        end
+        return
+    end
     if scanActive then
         ns:Print("AH taramasi zaten devam ediyor...")
         return
@@ -3017,11 +3028,17 @@ function GearAdvisor:RefreshAll()
     end
 
     if mainFrame.scanBtn then
+        local scanOn = IsAHScanEnabled()
         local ahOpenNow = (_G.AuctionHouseFrame and _G.AuctionHouseFrame:IsShown()) and true or false
-        if ahOpenNow then
+        if not scanOn then
+            SetChipVisual(mainFrame.scanBtn, false)
+            mainFrame.scanBtn.label:SetText("AH Kapali")
+        elseif ahOpenNow then
             SetChipVisual(mainFrame.scanBtn, true, 0.25, 0.88, 0.50)
+            mainFrame.scanBtn.label:SetText("AH Tara")
         else
             SetChipVisual(mainFrame.scanBtn, false)
+            mainFrame.scanBtn.label:SetText("AH Tara")
         end
     end
 
@@ -3031,7 +3048,9 @@ function GearAdvisor:RefreshAll()
         for _ in pairs(store.items) do totalCached = totalCached + 1 end
     end
     if not scanActive then
-        if totalCached > 0 then
+        if not IsAHScanEnabled() then
+            mainFrame.scanStatusText:SetText("AH tarama kapali (/frkn)")
+        elseif totalCached > 0 then
             local srcTag = (store.source and store.source ~= "") and (" [" .. store.source .. "]") or ""
             mainFrame.scanStatusText:SetText(string.format("%s | %d%s", FormatAge(store.t), totalCached, srcTag))
         else
@@ -3328,6 +3347,10 @@ function GearAdvisor:RefreshButtons()
     if not show and charQuickBtn then
         charQuickBtn:Hide()
     end
+    if ahScanBtn then
+        local showAH = IsAHScanEnabled() and _G.AuctionHouseFrame and _G.AuctionHouseFrame:IsShown()
+        ahScanBtn:SetShown(showAH and true or false)
+    end
 end
 
 local function HookAuctionatorEvents()
@@ -3352,7 +3375,7 @@ local function HookAuctionatorEvents()
     auctionatorHooked = true
     local listener = {
         ReceiveEvent = function()
-            if scanActive then return end
+            if scanActive or not IsAHScanEnabled() then return end
             local imp = TryImportExternalAHData(true)
             if imp > 0 and mainFrame and mainFrame:IsShown() then
                 GearAdvisor:RefreshAll()
@@ -3372,9 +3395,11 @@ evFrame:RegisterEvent("AUCTION_HOUSE_CLOSED")
 evFrame:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
 evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
     if event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then
-        OnBrowseResultsEvent()
+        if IsAHScanEnabled() then
+            OnBrowseResultsEvent()
+        end
     elseif event == "REPLICATE_ITEM_LIST_UPDATE" then
-        if scanMode ~= "browse" then
+        if IsAHScanEnabled() and scanMode ~= "browse" then
             BeginReadingReplicateData()
         end
     elseif event == "GET_ITEM_INFO_RECEIVED" then
@@ -3412,11 +3437,13 @@ evFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
         end
     elseif event == "AUCTION_HOUSE_SHOW" then
         HookAuctionatorEvents()
-        if not ns:IsInCombat() and _G.AuctionHouseFrame then
+        if IsAHScanEnabled() and not ns:IsInCombat() and _G.AuctionHouseFrame then
             local b = EnsureAHScanButton()
             b:ClearAllPoints()
             b:SetPoint("TOPRIGHT", _G.AuctionHouseFrame, "TOPRIGHT", -34, -2)
             b:Show()
+        elseif ahScanBtn then
+            ahScanBtn:Hide()
         end
         if mainFrame and mainFrame:IsShown() then
             GearAdvisor:RefreshAll()

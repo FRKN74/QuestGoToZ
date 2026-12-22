@@ -656,7 +656,7 @@ local function CreateConfigFrame()
     table.insert(f.controls, sHealBox)
 
     local tankBox = CreateGroupBox(p3, "Tank, Threat & Nisan Uyarisi", -146, 134)
-    CreateCheckbox(f, tankBox, "Tank aggro renkleri (Yesil=sende / Turuncu / Kirmizi=degil)", 10, -26,
+    CreateCheckbox(f, tankBox, "Tank aggro renkleri (Mavi=sende / Turuncu / Kirmizi=degil)", 10, -26,
         function() return ns.db.tankThreatColors end,
         function(v)
             ns.db.tankThreatColors = v
@@ -726,6 +726,16 @@ local function CreateConfigFrame()
         function(v)
             ns.db.showGearQuestBtn = v
             ns.db.gearQuestTooltip = v
+        end
+    )
+    CreateCheckbox(f, bagBox, "AH Tarama Ozelligi", 206, -120,
+        function() return ns.db.enableAHScan == true end,
+        function(v)
+            ns.db.enableAHScan = v
+            if ns.GearAdvisor then
+                ns.GearAdvisor:RefreshButtons()
+                ns.GearAdvisor:RefreshAll()
+            end
         end
     )
 

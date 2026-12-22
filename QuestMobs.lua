@@ -1601,26 +1601,85 @@ local function InstallBagHooks()
 end
 
 -- =====================================================================
--- Tank Aggro Nameplate Can Bari Renkleri (Bende=Yesil, Kayiyor=Turuncu, Degil=Kirmizi)
+-- Dusman vs Dost Nameplate Isim Ayrımı + Tank Aggro Can Bari Renkleri
+-- Dusman ismi: Her zaman Kirmizi (Secili hedefte bile beyaza donup dostla karismaz!)
+-- Notr mob ismi: Altin Sarisi  |  Dost oyuncu/NPC ismi: Parlak Dost Yesili
+-- Tank Aggro Bari: Bende=Tank Mavisi (Dost yesiliyle asla karismaz!), Kayiyor=Turuncu, Degil=Kirmizi
 -- Midnight secret/forbidden korumali: kisitliysa sessizce atlar, 0 hata.
 -- =====================================================================
 local threatHookInstalled = false
 
-local function ApplyTankThreatColor(unitFrame)
-    local db = ns.db or ns.DEFAULTS
-    if not db.tankThreatColors or type(unitFrame) ~= "table" then
-        return
-    end
-
+local function IsValidNameplateFrame(unitFrame)
+    if type(unitFrame) ~= "table" then return nil end
     if type(unitFrame.IsForbidden) == "function" then
         local okF, forb = pcall(unitFrame.IsForbidden, unitFrame)
         if not okF or not ns:IsSafeBoolean(forb) or forb then
-            return
+            return nil
         end
     end
-
     local unit = unitFrame.displayedUnit or unitFrame.unit
     if not ns:IsSafeString(unit) or not unit:match("^nameplate") then
+        return nil
+    end
+    return unit
+end
+
+local function ApplyNameplateNameColor(unitFrame)
+    local unit = IsValidNameplateFrame(unitFrame)
+    if not unit then return end
+
+    local nameFS = unitFrame.name
+    if type(nameFS) ~= "table" or type(nameFS.SetVertexColor) ~= "function" then
+        return
+    end
+
+    local okAtk, canAttack = ns:SafeGlobal("UnitCanAttack", "player", unit)
+    local isAttackable = (okAtk and ns:IsSafeBoolean(canAttack) and canAttack) or false
+
+    if isAttackable then
+        local okCmb, inCombat = ns:SafeGlobal("UnitAffectingCombat", unit)
+        local fighting = (okCmb and ns:IsSafeBoolean(inCombat) and inCombat) or false
+        local okR, reaction = ns:SafeGlobal("UnitReaction", unit, "player")
+        local isNeutral = (not fighting) and okR and ns:IsSafeNumber(reaction) and reaction == 4
+
+        if isNeutral then
+            -- Notr / Sari saldirilabilir mob
+            pcall(nameFS.SetVertexColor, nameFS, 1.0, 0.86, 0.18)
+        else
+            -- Dusman mob veya PvP dusman oyuncu: Secili hedef olsa bile HER ZAMAN NET KIRMIZI!
+            local okTgt, isTarget = ns:SafeGlobal("UnitIsUnit", unit, "target")
+            if okTgt and ns:IsSafeBoolean(isTarget) and isTarget then
+                pcall(nameFS.SetVertexColor, nameFS, 1.0, 0.34, 0.30)
+            else
+                pcall(nameFS.SetVertexColor, nameFS, 1.0, 0.22, 0.22)
+            end
+        end
+        return
+    end
+
+    local okFr, isFriend = ns:SafeGlobal("UnitIsFriend", "player", unit)
+    if okFr and ns:IsSafeBoolean(isFriend) and isFriend then
+        local okP, isPlayer = ns:SafeGlobal("UnitIsPlayer", unit)
+        if okP and ns:IsSafeBoolean(isPlayer) and isPlayer then
+            -- Dost oyuncular: Parlak Turkuaz-Yesil (dusman kirmizisindan aninda ayrilir)
+            pcall(nameFS.SetVertexColor, nameFS, 0.30, 0.96, 0.72)
+        else
+            -- Dost NPC'ler: Parlak Dost Yesili
+            pcall(nameFS.SetVertexColor, nameFS, 0.32, 0.96, 0.42)
+        end
+    end
+end
+
+local function ApplyTankThreatColor(unitFrame)
+    ApplyNameplateNameColor(unitFrame)
+
+    local db = ns.db or ns.DEFAULTS
+    if not db.tankThreatColors then
+        return
+    end
+
+    local unit = IsValidNameplateFrame(unitFrame)
+    if not unit then
         return
     end
 
@@ -1655,11 +1714,11 @@ local function ApplyTankThreatColor(unitFrame)
     end
 
     if status == 3 then
-        -- Aggro kesin sende: YESIL
-        pcall(hb.SetStatusBarColor, hb, 0.15, 0.92, 0.32)
+        -- Aggro kesin sende: PARLAK TANK MAVISI (Dost yesiliyle asla karismaz!)
+        pcall(hb.SetStatusBarColor, hb, 0.20, 0.70, 1.0)
     elseif status == 2 then
         -- Aggro sende ama kaybetmek uzeresin: TURUNCU/SARI
-        pcall(hb.SetStatusBarColor, hb, 1.0, 0.72, 0.12)
+        pcall(hb.SetStatusBarColor, hb, 1.0, 0.68, 0.10)
     else
         -- Savasta ama aggro sende DEGIL (nil, 0 veya 1): PARLAK KIRMIZI
         pcall(hb.SetStatusBarColor, hb, 1.0, 0.14, 0.14)
@@ -1667,10 +1726,6 @@ local function ApplyTankThreatColor(unitFrame)
 end
 
 function QuestMobs:RefreshThreatColors()
-    local db = ns.db or ns.DEFAULTS
-    if not db.tankThreatColors then
-        return
-    end
     local okAll, plates = ns:TrySafeC("C_NamePlate", "GetNamePlates")
     if okAll and type(plates) == "table" then
         for i = 1, #plates do
@@ -1697,6 +1752,16 @@ local function InstallThreatHooks()
     if type(_G.CompactUnitFrame_UpdateHealthColor) == "function" then
         hooksecurefunc("CompactUnitFrame_UpdateHealthColor", function(frame)
             pcall(ApplyTankThreatColor, frame)
+        end)
+    end
+    if type(_G.CompactUnitFrame_UpdateName) == "function" then
+        hooksecurefunc("CompactUnitFrame_UpdateName", function(frame)
+            pcall(ApplyNameplateNameColor, frame)
+        end)
+    end
+    if type(_G.CompactUnitFrame_UpdateSelectionHighlight) == "function" then
+        hooksecurefunc("CompactUnitFrame_UpdateSelectionHighlight", function(frame)
+            pcall(ApplyNameplateNameColor, frame)
         end)
     end
 end
@@ -1763,6 +1828,7 @@ end)
 
 ns:RegisterCallback("TARGET_CHANGED", function()
     QuestMobs:RefreshAllNameplates()
+    QuestMobs:RefreshThreatColors()
 end)
 
 ns:RegisterCallback("CONFIG_CHANGED", function()
